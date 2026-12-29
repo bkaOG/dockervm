@@ -67,7 +67,7 @@ func FindCommand(name string) *CommandDoc {
 func RenderText(w io.Writer, topic string) error {
 	switch topic {
 	case "":
-		fmt.Fprintf(w, "dockervm — turn Docker images into tiny VM images for KVM, Nomad, and Proxmox\n\n")
+		fmt.Fprintf(w, "dockervm — turn Docker images into tiny VM images for KVM and Nomad\n\n")
 		fmt.Fprintf(w, "%s\n", overview)
 		fmt.Fprintf(w, "\nCommands:\n")
 		for _, c := range commands {
@@ -87,7 +87,7 @@ func RenderText(w io.Writer, topic string) error {
 	}
 	c := FindCommand(topic)
 	if c == nil {
-		return fmt.Errorf("unknown help topic %q (try: build, run, nomad, proxmox, help, version, config)", topic)
+		return fmt.Errorf("unknown help topic %q (try: build, run, nomad, help, version, config)", topic)
 	}
 	fmt.Fprintf(w, "%s\n\n%s\n", c.Usage, c.Short)
 	if c.Long != "" {

@@ -1,5 +1,5 @@
-// Command dockervm turns Docker images into tiny bootable VM images for KVM,
-// Nomad, and Proxmox. See docs/design.md for the architecture.
+// Command dockervm turns Docker images into tiny bootable VM images for KVM
+// and Nomad. See docs/design.md for the architecture.
 package main
 
 import (
@@ -19,7 +19,6 @@ import (
 	"github.com/bkaOG/dockervm/internal/logging"
 	"github.com/bkaOG/dockervm/internal/manifest"
 	"github.com/bkaOG/dockervm/internal/nomad"
-	"github.com/bkaOG/dockervm/internal/proxmox"
 	"github.com/bkaOG/dockervm/internal/qemu"
 	"github.com/bkaOG/dockervm/internal/size"
 )
@@ -39,8 +38,6 @@ func main() {
 		code = cmdRun(os.Args[2:])
 	case "nomad":
 		code = cmdNomad(os.Args[2:])
-	case "proxmox":
-		code = cmdProxmox(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Printf("dockervm %s\n", version)
 	case "help", "--help", "-h":
@@ -60,7 +57,6 @@ Usage:
   dockervm build  (-f Dockerfile | --image REF) -o DIR [flags]
   dockervm run    DIR [flags]
   dockervm nomad  DIR --artifact-url URL [flags]   (prints job HCL)
-  dockervm proxmox DIR --vmid N [flags]            (prints import script)
   dockervm help   [command|config] [--format text|markdown|json] [--llm]
   dockervm version
 
@@ -377,8 +373,8 @@ func cmdBuild(args []string) int {
 // diskSpec picks the disk image and format from the manifest/output dir.
 // In strict mode only the preferred format is considered and a missing file
 // is an error (used by nomad, where the artifact URL must match the drive
-// path exactly). Non-strict mode falls back to the other format (used by run
-// and proxmox, where the local file is what gets used/copied).
+// path exactly). Non-strict mode falls back to the other format (used by run,
+// where the local file is what gets used).
 func diskSpec(m *manifest.Manifest, dir string, prefer string, strict bool) (path, format string, err error) {
 	order := []string{prefer}
 	if !strict {
@@ -636,81 +632,6 @@ func cmdNomad(args []string) int {
 		return 1
 	}
 	fmt.Print(hcl)
-	return 0
-}
-
-func cmdProxmox(args []string) int {
-	cfg, configPath, err := loadConfigFor(args)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "proxmox: %v\n", err)
-		return 2
-	}
-	if configPath != "" {
-		fmt.Fprintf(os.Stderr, "proxmox: using config file %s (explicit flags override config values)\n", configPath)
-	}
-	p := cfg.Proxmox
-
-	fs := flag.NewFlagSet("proxmox", flag.ExitOnError)
-	logFlags := addLoggingFlags(fs)
-	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
-	vmid := fs.Int("vmid", intDefault(p.VMID, 0), "Proxmox VM ID (required)")
-	name := fs.String("name", p.Name, "VM name (default: dockervm-<image>)")
-	storage := fs.String("storage", strDefault(p.Storage, "local-lvm"), "Proxmox storage for the imported disk")
-	imagePath := fs.String("image-path", p.ImagePath, "image path on the Proxmox host (default: image file name)")
-	memory := fs.Int("memory", intDefault(p.Memory, 512), "RAM in MiB")
-	cpus := fs.Int("cpus", intDefault(p.CPUs, 1), "number of vCPUs")
-	bridge := fs.String("bridge", strDefault(p.Bridge, "vmbr0"), "network bridge")
-	start := fs.Bool("start", boolDefault(p.Start, true), "start the VM after import")
-	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: dockervm proxmox DIR --vmid N [flags]\n\nPrints a Proxmox import script to stdout; review it, copy the image to the Proxmox host, then run it there.\nConfig file: dockervm.yaml (section \"proxmox\"). See \"dockervm help proxmox\".\n\n")
-		fs.PrintDefaults()
-	}
-	_ = parseInterspersed(fs, args)
-	logFlags.init()
-	if fs.NArg() != 1 {
-		fs.Usage()
-		return 2
-	}
-	dir := fs.Arg(0)
-	m, err := manifest.Load(dir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	if *vmid <= 0 {
-		fmt.Fprintln(os.Stderr, "proxmox: --vmid is required")
-		return 2
-	}
-
-	diskFile, _, err := diskSpec(m, dir, "qcow2", false)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	vmName := *name
-	if vmName == "" {
-		vmName = "dockervm-" + sanitizeName(m.SourceImage)
-	}
-	imgPath := *imagePath
-	if imgPath == "" {
-		imgPath = filepath.Base(diskFile)
-	}
-
-	script, err := proxmox.ImportScript(proxmox.Spec{
-		VMID:      *vmid,
-		Name:      vmName,
-		Storage:   *storage,
-		ImagePath: imgPath,
-		MemoryMiB: *memory,
-		CPUs:      *cpus,
-		Bridge:    *bridge,
-		Start:     *start,
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	fmt.Print(script)
 	return 0
 }
 

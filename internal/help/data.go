@@ -9,7 +9,7 @@ image (raw/qcow2) with a configurable disk size. The VM boots your image's
 entrypoint/cmd under a static Go PID 1 (dockervm-init) with guest networking
 (LAN bridge, DHCP or static IP), app restart supervision, a busybox shell,
 and optional OpenSSH with post-quantum key exchange. Images run on local
-QEMU/KVM, as Nomad jobs, and as Proxmox VMs.`
+QEMU/KVM and as Nomad jobs.`
 
 var conventions = []string{
 	"Config files: every command accepts --config FILE (YAML). Without it, ./dockervm.yaml or ./dockervm.yml is used when present. Precedence: explicit CLI flags > config file > built-in defaults. Unknown config fields are rejected.",
@@ -141,34 +141,10 @@ for direct kernel boot). Service discovery uses the VM's LAN IP directly.`,
 		},
 	},
 	{
-		Name:  "proxmox",
-		Usage: "dockervm proxmox DIR --vmid N [flags]",
-		Short: "Print a Proxmox VE import script (qm create + qm importdisk).",
-		Long: `Generates an idempotent bash script: qm create (q35, OVMF,
-virtio-scsi-single, serial console) -> qm importdisk -> attach scsi0 ->
-efidisk -> optional qm start. Review it, copy the image to the Proxmox host,
-then run it there. The VM attaches to a bridge and configures its LAN IP via
-DHCP or the static address baked into the image.`,
-		Flags: []FlagDoc{
-			{"config", "string", "", "YAML config file (default: ./dockervm.yaml when present)", ""},
-			{"vmid", "int", "0", "Proxmox VM ID (required)", "proxmox.vmid"},
-			{"name", "string", "", "VM name (default: dockervm-<image>)", "proxmox.name"},
-			{"storage", "string", "local-lvm", "Proxmox storage for the imported disk", "proxmox.storage"},
-			{"image-path", "string", "", "Image path on the Proxmox host (default: image file name)", "proxmox.imagePath"},
-			{"memory", "int", "512", "RAM in MiB", "proxmox.memory"},
-			{"cpus", "int", "1", "Number of vCPUs", "proxmox.cpus"},
-			{"bridge", "string", "vmbr0", "Network bridge", "proxmox.bridge"},
-			{"start", "bool", "true", "Start the VM after import", "proxmox.start"},
-		},
-		Examples: []string{
-			"dockervm proxmox out/myapp --vmid 100 --storage local-lvm > import-proxmox.sh",
-		},
-	},
-	{
 		Name:  "help",
 		Usage: "dockervm help [command|config] [--format text|markdown|json] [--llm]",
 		Short: "Versatile help: per-command text, config reference, LLM-optimized markdown, or JSON.",
-		Long: `Topics: a command name (build, run, nomad, proxmox, help, version) or
+		Long: `Topics: a command name (build, run, nomad, help, version) or
 "config" for the YAML reference. --llm renders the comprehensive single
 document optimized for LLM/agents. --format json emits structured data.`,
 		Flags: []FlagDoc{
@@ -248,14 +224,6 @@ var configFields = []FieldDoc{
 	{"nomad.vmGateway", "string", "Static guest gateway"},
 	{"nomad.vmDNS", "string", "Static guest DNS servers, comma separated"},
 	{"nomad.format", "string", "raw or qcow2"},
-	{"proxmox.vmid", "int", "Proxmox VM ID"},
-	{"proxmox.name", "string", "VM name"},
-	{"proxmox.storage", "string", "Proxmox storage"},
-	{"proxmox.imagePath", "string", "Image path on the Proxmox host"},
-	{"proxmox.memory", "int", "RAM in MiB"},
-	{"proxmox.cpus", "int", "Number of vCPUs"},
-	{"proxmox.bridge", "string", "Network bridge"},
-	{"proxmox.start", "bool", "Start the VM after import"},
 }
 
 const configExample = `# dockervm.yaml — every section optional; CLI flags override these values.
@@ -296,12 +264,6 @@ nomad:
   bridge: br0
   # vmIP: 10.0.0.5/24          # requires kernelURL
   # vmGateway: 10.0.0.1
-
-proxmox:
-  vmid: 100
-  storage: local-lvm
-  bridge: vmbr0
-  start: true
 `
 
 var exitCodes = []ExitCodeDoc{
@@ -315,7 +277,7 @@ var exitCodes = []ExitCodeDoc{
 func init() {
 	for i := range commands {
 		switch commands[i].Name {
-		case "build", "run", "nomad", "proxmox":
+		case "build", "run", "nomad":
 			commands[i].Flags = append(commands[i].Flags, loggingFlagDocs...)
 		}
 	}

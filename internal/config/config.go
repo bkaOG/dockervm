@@ -24,10 +24,9 @@ var discoverNames = []string{"dockervm.yaml", "dockervm.yml"}
 // optional. Scalar pointers are nil when unset, so built-in defaults apply;
 // explicit zero/false values in the file are respected.
 type File struct {
-	Build   BuildSection   `yaml:"build"`
-	Run     RunSection     `yaml:"run"`
-	Nomad   NomadSection   `yaml:"nomad"`
-	Proxmox ProxmoxSection `yaml:"proxmox"`
+	Build BuildSection `yaml:"build"`
+	Run   RunSection   `yaml:"run"`
+	Nomad NomadSection `yaml:"nomad"`
 }
 
 type BuildSection struct {
@@ -108,17 +107,6 @@ type NomadSection struct {
 	VMGateway        string   `yaml:"vmGateway"`
 	VMDNS            string   `yaml:"vmDNS"`
 	Format           string   `yaml:"format"`
-}
-
-type ProxmoxSection struct {
-	VMID      *int   `yaml:"vmid"`
-	Name      string `yaml:"name"`
-	Storage   string `yaml:"storage"`
-	ImagePath string `yaml:"imagePath"`
-	Memory    *int   `yaml:"memory"`
-	CPUs      *int   `yaml:"cpus"`
-	Bridge    string `yaml:"bridge"`
-	Start     *bool  `yaml:"start"`
 }
 
 // Load reads and strictly parses a YAML config file. Unknown fields are

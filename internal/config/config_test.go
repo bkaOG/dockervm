@@ -39,9 +39,6 @@ build:
 run:
   memory: 1024
   kvm: false
-proxmox:
-  vmid: 100
-  start: false
 `)
 	f, err := Load(path)
 	if err != nil {
@@ -73,12 +70,6 @@ proxmox:
 	}
 	if *f.Run.Memory != 1024 {
 		t.Errorf("run.memory = %v", f.Run.Memory)
-	}
-	if f.Proxmox.Start == nil || *f.Proxmox.Start {
-		t.Errorf("proxmox.start: explicit false must be respected")
-	}
-	if *f.Proxmox.VMID != 100 {
-		t.Errorf("proxmox.vmid = %v", f.Proxmox.VMID)
 	}
 }
 

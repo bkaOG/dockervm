@@ -16,7 +16,7 @@ func TestRenderTextOverview(t *testing.T) {
 		t.Fatalf("RenderText: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"Commands:", "build", "run", "nomad", "proxmox", "Conventions:", "--llm"} {
+	for _, want := range []string{"Commands:", "build", "run", "nomad", "Conventions:", "--llm"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("overview missing %q", want)
 		}
@@ -42,7 +42,7 @@ func TestRenderTextConfig(t *testing.T) {
 		t.Fatalf("RenderText: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"build.diskSize", "build.ssh.enabled", "proxmox.vmid", "Example:"} {
+	for _, want := range []string{"build.diskSize", "build.ssh.enabled", "nomad.artifactURL", "Example:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("config help missing %q", want)
 		}
@@ -71,7 +71,6 @@ func TestRenderLLMMarkdown(t *testing.T) {
 		"### dockervm build",
 		"### dockervm run",
 		"### dockervm nomad",
-		"### dockervm proxmox",
 		"## YAML config file",
 		"mlkem768x25519-sha256",
 		"## Exit codes",

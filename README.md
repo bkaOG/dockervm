@@ -3,7 +3,7 @@
 [![CI](https://github.com/bkaOG/dockervm/actions/workflows/ci.yml/badge.svg)](https://github.com/bkaOG/dockervm/actions/workflows/ci.yml)
 
 Turn any Dockerfile (or existing Docker image) into a tiny, bootable VM image with a
-configurable disk size — runnable on KVM, in Nomad, and on Proxmox.
+configurable disk size — runnable on local KVM/QEMU and in Nomad.
 
 ## Vision
 
@@ -18,7 +18,8 @@ hardware-virtualized machine out of it:
 - **Configurable disk size** — pick the virtual disk size at build time (e.g. `512M`,
   `2G`, `10G`); the root filesystem is created to match.
 - **Portable artifacts** — plain `raw`/`qcow2` disk images plus a kernel. Run them on
-  local QEMU/KVM, schedule them with Nomad, or import them into Proxmox.
+  local QEMU/KVM or schedule them with Nomad. The qcow2 format also imports into other
+  hypervisors manually (e.g. Proxmox `qm importdisk`).
 
 ## How it works (summary)
 
@@ -34,7 +35,7 @@ bootable disk image (GPT):
       └── root (ext4): your image's rootfs, sized via --disk-size
       │
       ├── raw  ──► local QEMU/KVM, Nomad (raw_exec + qemu)
-      └── qcow2 ─► Proxmox (qm importdisk), Nomad
+      └── qcow2 ─► Nomad, other hypervisors (manual import)
 ```
 
 See [docs/design.md](docs/design.md) for the full architecture, disk layout, and the
@@ -71,10 +72,6 @@ bin/dockervm run out/nginx --shell
 bin/dockervm nomad out/nginx --artifact-url https://example.com/images/nginx/disk.img \
   --kernel-url https://example.com/images/nginx/vmlinuz \
   --bridge br0 --vm-ip 10.0.0.5/24 --vm-gateway 10.0.0.1 > nginx.nomad.hcl
-
-# Generate a Proxmox import script (review it, copy the image to the
-# Proxmox host, run it there); the VM attaches to vmbr0 and uses DHCP
-bin/dockervm proxmox out/nginx --vmid 100 --storage local-lvm > import-proxmox.sh
 ```
 
 ### Guest runtime behavior
@@ -154,7 +151,6 @@ build:
   rootPasswordFile: ./rootpw.txt
 run:    { memory: 512, bridge: virbr0 }
 nomad:  { artifactURL: https://example.com/nginx/disk.img, bridge: br0 }
-proxmox: { vmid: 100, storage: local-lvm }
 ```
 
 ```sh
@@ -242,8 +238,7 @@ with the tarballs and checksums attached.
 The core pipeline is implemented: `build` (Dockerfile/image → raw/qcow2 VM
 image with configurable disk size), `run` (local QEMU/KVM with LAN bridge
 networking and a busybox shell mode), `nomad` (job generation with bridge
-networking and static-IP overrides), and `proxmox` (import script
-generation), plus the static `dockervm-init` PID 1 with guest network
+networking and static-IP overrides), plus the static `dockervm-init` PID 1 with guest network
 configuration (DHCP/static), app restart supervision, and an OpenSSH server
 with post-quantum key exchange (`--ssh`), root password, and authorized keys.
 All commands support YAML config files (`dockervm.yaml`) with flag override

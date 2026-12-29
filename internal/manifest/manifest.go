@@ -1,6 +1,5 @@
 // Package manifest defines build-manifest.json, the metadata file written
-// next to every built VM image and consumed by the run/nomad/proxmox
-// generators.
+// next to every built VM image and consumed by the run/nomad generators.
 package manifest
 
 import (

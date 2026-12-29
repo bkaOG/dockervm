@@ -6,8 +6,10 @@
 2. Output: a tiny bootable VM image with a **configurable virtual disk size**.
 3. Targets:
    - local QEMU/KVM (`dockervm run`),
-   - **Nomad** (scheduling VMs as tasks),
-   - **Proxmox VE** (import as a real VM).
+   - **Nomad** (scheduling VMs as tasks).
+
+   The raw/qcow2 images can also be imported into other hypervisors manually
+   (e.g. Proxmox `qm importdisk`).
 4. Builds must run **without root** on the build host (no mounts, no loop devices).
 
 Non-goals (for now): running Docker *inside* the VM, live migration, GPU passthrough,
@@ -63,7 +65,7 @@ Windows images, daemonless image builds (skopeo/umoci support is a possible late
 ## Boot chain
 
 1. UEFI firmware (OVMF) loads `EFI/BOOT/BOOTX64.EFI` — the UEFI *fallback path*, so no
-   NVRAM/efibootmgr setup is needed on any target (QEMU, Nomad host, Proxmox).
+   NVRAM/efibootmgr setup is needed on any target (QEMU, Nomad host, or any other hypervisor).
 2. systemd-boot reads `loader/entries/dockervm.conf` and boots the kernel with:
 
    ```
@@ -157,15 +159,6 @@ per-deployment IPs are injected as kernel cmdline overrides
 (`--vm-ip/--vm-gateway/--vm-dns`, requires `--kernel-url`); otherwise the guest uses
 DHCP. Service discovery uses the VM's LAN IP directly.
 
-### Proxmox VE
-
-`dockervm proxmox` generates an idempotent import script:
-`qm create` (q35, OVMF, virtio-scsi-single, serial console) → `qm importdisk` with the
-qcow2/raw image → attach as scsi0 → add efidisk → `qm start`. Because the kernel cmdline
-uses `root=PARTUUID`, the disk controller choice on Proxmox does not affect booting.
-The VM attaches to a bridge (`--bridge`, default `vmbr0`) and configures its LAN IP
-inside the guest via DHCP or the static address baked into the image.
-
 ## SSH access: OpenSSH with post-quantum key exchange
 
 The guest SSH server is **OpenSSH ≥ 9.0**, not dropbear. Dropbear has no
@@ -241,7 +234,7 @@ server is simply reachable at `<vm-ip>:<port>` — `ssh root@<vm-ip>`.
 ## Repository layout
 
 ```
-cmd/dockervm/        CLI: build, run, nomad, proxmox
+cmd/dockervm/        CLI: build, run, nomad
 cmd/dockervm-init/   static PID-1 init injected into the VM
 internal/
   build/             end-to-end pipeline orchestration
@@ -263,7 +256,6 @@ internal/
   manifest/          build-manifest.json schema
   qemu/              QEMU argv construction
   nomad/             Nomad job generation
-  proxmox/           Proxmox import script generation
 ```
 
 Build/CI: `Makefile` targets `build`, `test`, `vet`, `install`, and `dist`
@@ -290,7 +282,7 @@ or `./dockervm.yml` in the current directory is used when present.
 - **Strict parsing**: `yaml.Decoder.KnownFields(true)` rejects unknown fields
   so typos fail loudly. Empty files are valid (empty config).
 - **Schema**: `internal/config` mirrors every command's options
-  (`build`, `run`, `nomad`, `proxmox` sections). Sizes and durations stay
+  (`build`, `run`, `nomad` sections). Sizes and durations stay
   strings (`2G`, `1s`) and are parsed with the same code paths as flags.
 - **Help**: `internal/help` renders one curated data set as per-command text,
   a config field reference, comprehensive LLM-optimized markdown
