@@ -1,5 +1,7 @@
 # dockervm
 
+[![CI](https://github.com/bkaOG/dockervm/actions/workflows/ci.yml/badge.svg)](https://github.com/bkaOG/dockervm/actions/workflows/ci.yml)
+
 Turn any Dockerfile (or existing Docker image) into a tiny, bootable VM image with a
 configurable disk size — runnable on KVM, in Nomad, and on Proxmox.
 
@@ -214,6 +216,26 @@ The build host needs (mostly standard virtualization tooling):
 
 All image construction happens on a plain file — **no root, no loop devices, no
 mounts required** on the build host.
+
+## CI & standalone binaries
+
+`make dist` cross-compiles static, stripped binaries for **linux/amd64** and
+**linux/arm64** into `dist/`:
+
+```
+dist/dockervm-<version>-linux-amd64.tar.gz   # dockervm + dockervm-init
+dist/dockervm-<version>-linux-arm64.tar.gz   # dockervm + dockervm-init
+dist/checksums.txt                            # sha256 of both tarballs
+```
+
+Extract a tarball and keep both binaries side by side — the CLI locates
+`dockervm-init` next to its own executable (override with `--init-binary`).
+These tarballs are what you drop into a CI pipeline or copy to a build host.
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push/PR:
+`go vet` + `go test -race`, then `make dist` with the tarballs uploaded as a
+workflow artifact. Pushing a `v*` tag additionally creates a GitHub release
+with the tarballs and checksums attached.
 
 ## Status
 

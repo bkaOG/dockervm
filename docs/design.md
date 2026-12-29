@@ -266,6 +266,12 @@ internal/
   proxmox/           Proxmox import script generation
 ```
 
+Build/CI: `Makefile` targets `build`, `test`, `vet`, `install`, and `dist`
+(static stripped linux/amd64 + linux/arm64 tarballs with both binaries side by
+side, plus `dist/checksums.txt`);
+`.github/workflows/ci.yml` runs vet + `go test -race`, builds dist artifacts on
+every push/PR, and creates a GitHub release on `v*` tags.
+
 One external Go module dependency: **gopkg.in/yaml.v3** (YAML config files).
 Everything else is stdlib. All external tool invocations go through
 `internal/runner`, which is why the whole pipeline is unit-testable without
