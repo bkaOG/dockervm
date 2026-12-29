@@ -71,13 +71,18 @@ Windows images, daemonless image builds (skopeo/umoci support is a possible late
    ```
 
 3. `dockervm-init` (static Go binary, PID 1 inside the VM):
-   - mounts `/proc`, `/sys`, `/dev` (devtmpfs), `/tmp`, `/run`,
+   - mounts `/proc`, `/sys`, `/dev` (devtmpfs), `/tmp`, `/run`, and `devpts`
+     on `/dev/pts` (plus a `/dev/ptmx` symlink — needed for interactive SSH
+     sessions),
    - sets the hostname and a minimal `/etc/hosts`,
    - configures the guest NIC with the injected busybox: loopback up, first
      non-lo interface up, then DHCP (`udhcpc` in the background, lease applied
      by `/etc/udhcpc/dockervm.script`) or a static address/gateway/DNS,
+   - starts the OpenSSH server (`sshd -D -e`) as a supervised background
+     service when SSH is enabled — restarted if it exits, unless a shutdown
+     is in progress,
    - reads `/dockervm/config.json` (entrypoint, cmd, env, workdir, user,
-     network, restart policy — captured from the Docker image config and
+     network, restart policy, SSH — captured from the Docker image config and
      build flags at build time),
    - starts the workload as a child process, forwards signals, reaps zombies
      (tini-style), and restarts it according to the restart policy
@@ -86,9 +91,9 @@ Windows images, daemonless image builds (skopeo/umoci support is a possible late
    - powers the VM off when the workload exits for good.
 
    Kernel cmdline overrides (`dockervm.net=`, `dockervm.ip=`, `dockervm.gw=`,
-   `dockervm.dns=`, `dockervm.hostname=`, `dockervm.shell=1`) take precedence
-   over the baked-in config. `dockervm.shell=1` starts an interactive busybox
-   shell with a controlling TTY instead of the workload.
+   `dockervm.dns=`, `dockervm.hostname=`, `dockervm.shell=1`, `dockervm.ssh=0|1`)
+   take precedence over the baked-in config. `dockervm.shell=1` starts an
+   interactive busybox shell with a controlling TTY instead of the workload.
 
    Kernel requirement: `virtio_pci`, `virtio_blk` (or the storage driver of
    the target), `virtio_net`, and `ext4` **built into the kernel**, or an
@@ -144,6 +149,80 @@ uses `root=PARTUUID`, the disk controller choice on Proxmox does not affect boot
 The VM attaches to a bridge (`--bridge`, default `vmbr0`) and configures its LAN IP
 inside the guest via DHCP or the static address baked into the image.
 
+## SSH access: OpenSSH with post-quantum key exchange
+
+*(Implementation in progress — see README Status.)*
+
+The guest SSH server is **OpenSSH ≥ 10.0**, not dropbear. Dropbear has no
+post-quantum algorithm support at all; OpenSSH 10.0 added the hybrid key
+exchange `mlkem768x25519-sha256` (ML-KEM-768 per NIST FIPS 203 combined with
+X25519), enabled by default in 10.1.
+
+**Scope of the PQ protection, honestly stated:** it covers **key exchange
+only** — session confidentiality against "harvest now, decrypt later"
+attackers with a future quantum computer. Host-key and user authentication
+signatures remain classical (ed25519/RSA); post-quantum signature algorithms
+(ML-DSA / FIPS 204) are not yet supported by OpenSSH.
+
+### Build-time injection
+
+`--ssh` enables SSH. The build then:
+
+1. Locates `sshd` on the build host (`--sshd` to override) and **enforces
+   OpenSSH ≥ 10.0** (`sshd -V`); older versions are rejected with a clear
+   error because they lack the PQ key exchange.
+2. Locates `sshd-session` — OpenSSH 10 split the per-connection binary out of
+   the listener (`--sshd-session` to override; same directory and common
+   libexec paths are searched).
+3. Copies `sshd`, `sshd-session`, and their **entire shared-library closure**
+   (parsed from `ldd`, including the dynamic loader) into the rootfs at the
+   same absolute paths, so the loader and sshd's re-exec of sshd-session
+   work unchanged. This is why the SSH image grows by roughly the size of
+   libcrypto + libc + libsystemd.
+4. Generates host keys on the build host via `ssh-keygen` (ed25519 and
+   RSA-3072) into `/etc/ssh/`. Keys are per-image: all VMs built from the
+   same image share host keys (per-boot generation is future work).
+5. Writes a generated `/etc/ssh/sshd_config`:
+
+   ```
+   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org
+   PermitRootLogin prohibit-password    # or "yes" with --ssh-password-auth
+   PasswordAuthentication no            # or "yes" with --ssh-password-auth
+   UsePAM no                            # minimal images have no PAM
+   Subsystem sftp internal-sftp
+   ```
+
+   PQ hybrids are preferred, classical algorithms remain as fallback for
+   older clients.
+6. Ensures the `sshd` privilege-separation user exists in `/etc/passwd`
+   (mandatory since OpenSSH 7.5). The privsep directories (`/run/sshd`,
+   `/var/empty`) are created at boot by dockervm-init because `/run` is tmpfs.
+
+### Authentication
+
+- **Public keys**: `--ssh-authorized-key <key>` (repeatable; `@file` reads
+  one key per line) writes `/root/.ssh/authorized_keys` (0700/0600).
+- **Root password**: `--root-password` or `--root-password-file` (recommended
+  over the CLI flag, which lands in shell history). The password is hashed on
+  the build host with `openssl passwd -6 -stdin` (SHA-512 crypt, password via
+  stdin so it never appears in process arguments) and only the hash is
+  written to `/etc/shadow`. The plaintext is never stored; the manifest
+  records only `rootPasswordSet: true`. The password is used by SSH password
+  auth (when `--ssh-password-auth` is set), `su`, and any in-guest tooling.
+  There is no console getty — the serial console runs the workload or the
+  `--shell` busybox shell directly.
+- Key-only is the default (`PasswordAuthentication no`,
+  `PermitRootLogin prohibit-password`); `--ssh-password-auth` enables
+  password logins including root.
+
+### Runtime
+
+`dockervm-init` starts `sshd -D -e -f /etc/ssh/sshd_config` (foreground, logs
+to the serial console) as a supervised background service before starting the
+workload, and restarts it if it exits. `dockervm.ssh=0` on the kernel cmdline
+disables SSH at boot without rebuilding. With LAN bridge networking, the
+server is simply reachable at `<vm-ip>:<port>` — `ssh root@<vm-ip>`.
+
 ## Repository layout
 
 ```
@@ -152,6 +231,11 @@ cmd/dockervm-init/   static PID-1 init injected into the VM
 internal/
   build/             end-to-end pipeline orchestration
   busybox/           static busybox detection + injection (shell, udhcpc script)
+  ssh/               OpenSSH injection: sshd + sshd-session + library closure,
+                     host keys, PQ sshd_config, version enforcement
+  rootpw/            root password hashing (openssl SHA-512 crypt) into /etc/shadow
+  passwdutil/        /etc/passwd + /etc/shadow editing helpers
+  testutil/          shared test helpers (crafted ELF headers)
   size/              human-readable size parsing (512M, 2G, ...)
   disk/              partition layout math + image construction (sfdisk/mkfs/mtools)
   runner/            external command execution (real + recording mock for tests)
@@ -188,6 +272,12 @@ pipeline unpacks it with the system `tar` in one of three modes
 - Daemonless builds (skopeo + umoci) for rootless/CI environments without a Docker daemon.
 - Generating a minimal initramfs in pure Go (newc writer) so modular distro kernels work
   out of the box.
+- Per-boot SSH host key generation inside the guest (needs a static ssh-keygen or
+  build-time key scratch space) so every VM gets unique host keys.
+- Post-quantum **signatures** (ML-DSA) for SSH host/user keys once OpenSSH supports them;
+  today only key exchange is post-quantum.
+- SSH hardening options: per-user accounts, AllowUsers, custom KexAlgorithms/ciphers
+  flags, audit logging targets.
 - Firmware-assisted secure boot / UKI packaging (single signed EFI binary per VM).
 - virtio-fs instead of a block rootfs for faster builds and smaller images.
 - ARM64 (aarch64) target support.

@@ -98,6 +98,32 @@ bin/dockervm proxmox out/nginx --vmid 100 --storage local-lvm > import-proxmox.s
   into the manifest for reference; with bridge networking the app is simply
   reachable at `<vm-ip>:<port>` — no port publishing needed.
 
+### SSH access (design; implementation in progress)
+
+`--ssh` injects an **OpenSSH ≥ 10.0** server with **post-quantum hybrid key
+exchange** (`mlkem768x25519-sha256`, ML-KEM-768 + X25519) preferred in the
+generated `sshd_config`. Dropbear was evaluated and rejected: it has no
+post-quantum support. Note that PQ here covers key exchange only —
+authentication signatures remain classical. The build copies `sshd`,
+`sshd-session`, and their shared-library closure into the image, generates
+host keys, and `dockervm-init` runs sshd as a supervised background service.
+
+```sh
+# Key-based root login (default: password auth disabled)
+bin/dockervm build --image myapp -o out/myapp --ssh \
+  --ssh-authorized-key "ssh-ed25519 AAAA... you@laptop" \
+  --ssh-authorized-key @./team-keys.txt
+
+# ...or password login (hash only is stored, via openssl SHA-512 crypt)
+bin/dockervm build --image myapp -o out/myapp --ssh \
+  --root-password-file ./rootpw.txt --ssh-password-auth
+
+ssh root@<vm-ip>    # VM is on the LAN via bridge networking
+```
+
+See [docs/design.md](docs/design.md#ssh-access-openssh-with-post-quantum-key-exchange)
+for the full design, including what PQ does and does not protect.
+
 ### How the build works rootlessly
 
 The rootfs is exported with `docker export` and unpacked with `tar`. To
@@ -118,6 +144,8 @@ The build host needs (mostly standard virtualization tooling):
 | Docker (or podman) | build/pull images, export rootfs |
 | tar + fakeroot | rootfs extraction with ownership preserved (rootless) |
 | busybox-static | guest shell + network configuration inside the VM |
+| OpenSSH ≥ 10.0 (`sshd`, `sshd-session`, `ssh-keygen`) | guest SSH server with post-quantum key exchange (`--ssh`); older versions are rejected |
+| openssl | root password hashing (`--root-password[-file]`) |
 | util-linux (`sfdisk`) | GPT partitioning of the image file |
 | e2fsprogs (`mkfs.ext4`) | root filesystem, populated without root via `-d` |
 | dosfstools (`mkfs.vfat`) | EFI system partition |
@@ -139,7 +167,12 @@ networking and static-IP overrides), and `proxmox` (import script
 generation), plus the static `dockervm-init` PID 1 with guest network
 configuration (DHCP/static) and app restart supervision. Everything is
 covered by unit tests that mock the external tool invocations; an end-to-end
-boot test on a real KVM host is the next milestone. See
+boot test on a real KVM host is the next milestone.
+
+**In progress (uncommitted)**: SSH access — OpenSSH ≥ 10.0 with
+post-quantum key exchange, root password, and authorized keys. The design is
+documented above and in [docs/design.md](docs/design.md); the implementation
+is mid-refactor and not yet building. See
 [docs/design.md](docs/design.md) for architecture and known limitations.
 
 ## License
