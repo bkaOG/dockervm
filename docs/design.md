@@ -135,7 +135,19 @@ shell.
 `dockervm nomad` generates a job using the built-in `raw_exec` driver (no plugin
 required; needs `driver.raw_exec.enabled = true` on clients) that downloads the image
 via an `artifact` stanza and execs QEMU with the same argument construction as
-`dockervm run`, including bridge networking. Static per-deployment IPs are
+`dockervm run`, including bridge networking. Both disk formats work: `--format qcow2`
+(or `nomad.format: qcow2`) emits `-drive ...,format=qcow2` and QEMU reads qcow2
+natively, so clients need no qemu-img. Format selection is **strict** for Nomad: if the
+requested format is missing from the build output, generation fails instead of silently
+falling back, because the artifact URL and the drive path must agree.
+
+**Boot modes**: by default the all-in-one disk image is booted via OVMF — kernel and
+bootloader live in the image's EFI system partition, so only the disk artifact is
+needed. `--kernel-url` opts into direct kernel boot (no OVMF required on the client,
+faster boot), which downloads the kernel/initramfs as additional artifacts. Artifact
+stanzas carry explicit `destination` file names so downloads always match the QEMU
+argument paths regardless of URL basenames; `--artifact-checksum` adds a Nomad artifact
+checksum for the disk image. Static per-deployment IPs are
 injected as kernel cmdline overrides (`--vm-ip/--vm-gateway/--vm-dns`, requires
 `--kernel-url` for direct kernel boot); otherwise the guest uses DHCP. Service
 discovery uses the VM's LAN IP directly.

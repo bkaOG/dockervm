@@ -92,21 +92,22 @@ type RunSection struct {
 }
 
 type NomadSection struct {
-	ArtifactURL  string   `yaml:"artifactURL"`
-	Name         string   `yaml:"name"`
-	Datacenters  []string `yaml:"datacenters"`
-	Memory       *int     `yaml:"memory"`
-	CPUs         *int     `yaml:"cpus"`
-	KVM          *bool    `yaml:"kvm"`
-	KernelURL    string   `yaml:"kernelURL"`
-	InitramfsURL string   `yaml:"initramfsURL"`
-	Firmware     string   `yaml:"firmware"`
-	Net          string   `yaml:"net"`
-	Bridge       string   `yaml:"bridge"`
-	VMIP         string   `yaml:"vmIP"`
-	VMGateway    string   `yaml:"vmGateway"`
-	VMDNS        string   `yaml:"vmDNS"`
-	Format       string   `yaml:"format"`
+	ArtifactURL      string   `yaml:"artifactURL"`
+	ArtifactChecksum string   `yaml:"artifactChecksum"`
+	Name             string   `yaml:"name"`
+	Datacenters      []string `yaml:"datacenters"`
+	Memory           *int     `yaml:"memory"`
+	CPUs             *int     `yaml:"cpus"`
+	KVM              *bool    `yaml:"kvm"`
+	KernelURL        string   `yaml:"kernelURL"`
+	InitramfsURL     string   `yaml:"initramfsURL"`
+	Firmware         string   `yaml:"firmware"`
+	Net              string   `yaml:"net"`
+	Bridge           string   `yaml:"bridge"`
+	VMIP             string   `yaml:"vmIP"`
+	VMGateway        string   `yaml:"vmGateway"`
+	VMDNS            string   `yaml:"vmDNS"`
+	Format           string   `yaml:"format"`
 }
 
 type ProxmoxSection struct {

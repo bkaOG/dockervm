@@ -25,7 +25,7 @@ func TestJobHCLFirmwareBoot(t *testing.T) {
 		`job "dockervm-nginx"`,
 		`datacenters = ["dc1", "dc2"]`,
 		`driver = "raw_exec"`,
-		`source = "https://example.com/images/disk.img"`,
+		`source      = "https://example.com/images/disk.img"`,
 		`command = "qemu-system-x86_64"`,
 		`"-drive", "file=${NOMAD_TASK_DIR}/disk.img,format=raw,if=virtio"`,
 		`"-bios", "/usr/share/OVMF/OVMF_CODE.fd"`,
@@ -59,8 +59,8 @@ func TestJobHCLDirectKernelBoot(t *testing.T) {
 		t.Fatalf("JobHCL: %v", err)
 	}
 	for _, want := range []string{
-		`source = "https://example.com/vmlinuz"`,
-		`source = "https://example.com/initramfs.img"`,
+		`source      = "https://example.com/vmlinuz"`,
+		`source      = "https://example.com/initramfs.img"`,
 		`"-kernel", "${NOMAD_TASK_DIR}/vmlinuz"`,
 		`"-initrd", "${NOMAD_TASK_DIR}/initramfs.img"`,
 		`"-append", "root=PARTUUID=x rw init=/dockervm-init console=ttyS0 dockervm.net=static dockervm.ip=10.0.0.5/24 dockervm.gw=10.0.0.1"`,
@@ -82,6 +82,65 @@ func TestJobHCLErrors(t *testing.T) {
 	}
 	if _, err := JobHCL(Spec{ArtifactURL: "https://x"}); err == nil {
 		t.Error("expected error without JobName")
+	}
+}
+
+func TestJobHCLArtifactDestinations(t *testing.T) {
+	// Artifact destinations pin downloaded file names to the QEMU argument
+	// paths, regardless of the URL basename.
+	hcl, err := JobHCL(Spec{
+		JobName:        "vm",
+		ArtifactURL:    "https://cdn.example.com/signed/url?token=abc", // basename ≠ file name
+		DiskFileName:   "disk.qcow2",
+		DiskFormat:     "qcow2",
+		KernelURL:      "https://cdn.example.com/k/abc123",
+		KernelFileName: "vmlinuz",
+		InitramfsURL:   "https://cdn.example.com/i/xyz",
+		InitramfsName:  "initramfs.img",
+		Cmdline:        "root=PARTUUID=x rw",
+		Firmware:       "/ovmf.fd",
+	})
+	if err != nil {
+		t.Fatalf("JobHCL: %v", err)
+	}
+	for _, want := range []string{
+		`source      = "https://cdn.example.com/signed/url?token=abc"`,
+		`destination = "disk.qcow2"`,
+		`destination = "vmlinuz"`,
+		`destination = "initramfs.img"`,
+		"file=${NOMAD_TASK_DIR}/disk.qcow2,format=qcow2",
+		"# Boot mode: by default the all-in-one disk image is booted via OVMF",
+	} {
+		if !strings.Contains(hcl, want) {
+			t.Errorf("job HCL missing %q:\n%s", want, hcl)
+		}
+	}
+}
+
+func TestJobHCLArtifactChecksum(t *testing.T) {
+	withChecksum, err := JobHCL(Spec{
+		JobName:          "vm",
+		ArtifactURL:      "https://x/disk.img",
+		ArtifactChecksum: "sha256:abc123",
+		Firmware:         "/ovmf.fd",
+	})
+	if err != nil {
+		t.Fatalf("JobHCL: %v", err)
+	}
+	if !strings.Contains(withChecksum, `checksum = "sha256:abc123"`) {
+		t.Errorf("checksum missing:\n%s", withChecksum)
+	}
+
+	without, err := JobHCL(Spec{
+		JobName:     "vm",
+		ArtifactURL: "https://x/disk.img",
+		Firmware:    "/ovmf.fd",
+	})
+	if err != nil {
+		t.Fatalf("JobHCL: %v", err)
+	}
+	if strings.Contains(without, "checksum") {
+		t.Errorf("checksum block should be omitted when unset:\n%s", without)
 	}
 }
 

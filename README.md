@@ -62,7 +62,10 @@ bin/dockervm run out/nginx --bridge virbr0
 bin/dockervm run out/nginx --shell
 
 # Generate a Nomad job that runs the VM on a client bridge; optionally pin
-# a static IP via kernel cmdline overrides (requires --kernel-url)
+# a static IP via kernel cmdline overrides (requires --kernel-url).
+# qcow2 works too: --format qcow2 (QEMU reads it natively on the client).
+# Default boot is the all-in-one image via OVMF — only the disk artifact is
+# needed; --kernel-url opts into direct kernel boot with extra artifacts.
 bin/dockervm nomad out/nginx --artifact-url https://example.com/images/nginx/disk.img \
   --kernel-url https://example.com/images/nginx/vmlinuz \
   --bridge br0 --vm-ip 10.0.0.5/24 --vm-gateway 10.0.0.1 > nginx.nomad.hcl

@@ -353,12 +353,18 @@ func cmdBuild(args []string) int {
 }
 
 // diskSpec picks the disk image and format from the manifest/output dir.
-func diskSpec(m *manifest.Manifest, dir string, prefer string) (path, format string, err error) {
+// In strict mode only the preferred format is considered and a missing file
+// is an error (used by nomad, where the artifact URL must match the drive
+// path exactly). Non-strict mode falls back to the other format (used by run
+// and proxmox, where the local file is what gets used/copied).
+func diskSpec(m *manifest.Manifest, dir string, prefer string, strict bool) (path, format string, err error) {
 	order := []string{prefer}
-	if prefer == "raw" {
-		order = append(order, "qcow2")
-	} else {
-		order = append(order, "raw")
+	if !strict {
+		if prefer == "raw" {
+			order = append(order, "qcow2")
+		} else {
+			order = append(order, "raw")
+		}
 	}
 	for _, f := range order {
 		name, ok := m.Files[f]
@@ -369,6 +375,13 @@ func diskSpec(m *manifest.Manifest, dir string, prefer string) (path, format str
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 			return p, f, nil
 		}
+	}
+	if strict {
+		name := m.Files[prefer]
+		if name == "" {
+			return "", "", fmt.Errorf("format %q requested but the manifest lists no %s image (files: %v); rebuild with --format both or pass a different --format", prefer, prefer, m.Files)
+		}
+		return "", "", fmt.Errorf("format %q requested but %q not found in %s; rebuild with --format both or pass a different --format", prefer, name, dir)
 	}
 	return "", "", fmt.Errorf("no usable disk image found in %s (manifest files: %v)", dir, m.Files)
 }
@@ -409,7 +422,7 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	diskPath, diskFormat, err := diskSpec(m, dir, "raw")
+	diskPath, diskFormat, err := diskSpec(m, dir, "raw", false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -497,6 +510,7 @@ func cmdNomad(args []string) int {
 	fs := flag.NewFlagSet("nomad", flag.ExitOnError)
 	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
 	artifactURL := fs.String("artifact-url", n.ArtifactURL, "HTTP(S) URL serving the disk image (required)")
+	artifactChecksum := fs.String("artifact-checksum", n.ArtifactChecksum, "Nomad artifact checksum for the disk image, e.g. md5:... or sha256:...")
 	format := fs.String("format", strDefault(n.Format, "raw"), "disk image format to reference: raw or qcow2")
 	name := fs.String("name", n.Name, "job name (default: dockervm-<image>)")
 	datacenters := fs.String("datacenters", strDefault(strings.Join(n.Datacenters, ","), "dc1"), "comma-separated datacenters")
@@ -535,7 +549,7 @@ func cmdNomad(args []string) int {
 		fmt.Fprintf(os.Stderr, "nomad: invalid --format %q (want raw or qcow2)\n", *format)
 		return 2
 	}
-	diskFile, diskFormat, err := diskSpec(m, dir, *format)
+	diskFile, diskFormat, err := diskSpec(m, dir, *format, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -565,20 +579,21 @@ func cmdNomad(args []string) int {
 	}
 
 	hcl, err := nomad.JobHCL(nomad.Spec{
-		JobName:      jobName,
-		Datacenters:  strings.Split(*datacenters, ","),
-		ArtifactURL:  *artifactURL,
-		DiskFileName: filepath.Base(diskFile),
-		DiskFormat:   diskFormat,
-		KernelURL:    *kernelURL,
-		InitramfsURL: *initramfsURL,
-		Cmdline:      m.KernelCmdline,
-		CmdlineExtra: cmdlineExtra,
-		Firmware:     *firmware,
-		Net:          qemu.NetSpec{Mode: *net, Bridge: *bridge},
-		MemoryMiB:    *memory,
-		CPUs:         *cpus,
-		KVM:          *kvm,
+		JobName:          jobName,
+		Datacenters:      strings.Split(*datacenters, ","),
+		ArtifactURL:      *artifactURL,
+		ArtifactChecksum: *artifactChecksum,
+		DiskFileName:     filepath.Base(diskFile),
+		DiskFormat:       diskFormat,
+		KernelURL:        *kernelURL,
+		InitramfsURL:     *initramfsURL,
+		Cmdline:          m.KernelCmdline,
+		CmdlineExtra:     cmdlineExtra,
+		Firmware:         *firmware,
+		Net:              qemu.NetSpec{Mode: *net, Bridge: *bridge},
+		MemoryMiB:        *memory,
+		CPUs:             *cpus,
+		KVM:              *kvm,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -629,7 +644,7 @@ func cmdProxmox(args []string) int {
 		return 2
 	}
 
-	diskFile, _, err := diskSpec(m, dir, "qcow2")
+	diskFile, _, err := diskSpec(m, dir, "qcow2", false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

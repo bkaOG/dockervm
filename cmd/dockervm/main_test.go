@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,25 +118,64 @@ func TestDiskSpec(t *testing.T) {
 	m := &manifest.Manifest{Files: map[string]string{"raw": "disk.img", "qcow2": "disk.qcow2"}}
 
 	// Nothing on disk yet.
-	if _, _, err := diskSpec(m, dir, "raw"); err == nil {
+	if _, _, err := diskSpec(m, dir, "raw", false); err == nil {
 		t.Error("expected error when no image files exist")
 	}
 
 	writeTestFile(t, dir+"/disk.qcow2")
 	// Prefer qcow2 when asked, fall back otherwise.
-	p, f, err := diskSpec(m, dir, "qcow2")
+	p, f, err := diskSpec(m, dir, "qcow2", false)
 	if err != nil || f != "qcow2" || p != dir+"/disk.qcow2" {
 		t.Errorf("diskSpec qcow2 = %q, %q, %v", p, f, err)
 	}
-	p, f, err = diskSpec(m, dir, "raw")
+	p, f, err = diskSpec(m, dir, "raw", false)
 	if err != nil || f != "qcow2" {
 		t.Errorf("diskSpec raw fallback = %q, %q, %v; want qcow2 fallback", p, f, err)
 	}
 
 	writeTestFile(t, dir+"/disk.img")
-	p, f, err = diskSpec(m, dir, "raw")
+	p, f, err = diskSpec(m, dir, "raw", false)
 	if err != nil || f != "raw" || p != dir+"/disk.img" {
 		t.Errorf("diskSpec raw = %q, %q, %v", p, f, err)
+	}
+}
+
+func TestDiskSpecStrict(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Files: map[string]string{"raw": "disk.img", "qcow2": "disk.qcow2"}}
+	writeTestFile(t, dir+"/disk.img") // only raw exists
+
+	// Strict mode: requesting qcow2 must fail instead of silently falling
+	// back to raw (nomad artifact URL and drive path must agree).
+	if _, _, err := diskSpec(m, dir, "qcow2", true); err == nil {
+		t.Error("strict mode: expected error when requested format is missing")
+	} else if !strings.Contains(err.Error(), "qcow2") {
+		t.Errorf("strict error should name the format: %v", err)
+	}
+
+	// Strict mode with a format absent from the manifest entirely.
+	mNoQCOW2 := &manifest.Manifest{Files: map[string]string{"raw": "disk.img"}}
+	if _, _, err := diskSpec(mNoQCOW2, dir, "qcow2", true); err == nil ||
+		!strings.Contains(err.Error(), "manifest lists no qcow2") {
+		t.Errorf("expected clear manifest-missing error, got %v", err)
+	}
+
+	// Strict mode succeeds when the requested format exists.
+	writeTestFile(t, dir+"/disk.qcow2")
+	p, f, err := diskSpec(m, dir, "qcow2", true)
+	if err != nil || f != "qcow2" || p != dir+"/disk.qcow2" {
+		t.Errorf("strict qcow2 = %q, %q, %v", p, f, err)
+	}
+
+	// Non-strict mode still falls back.
+	p, f, err = diskSpec(m, dir, "qcow2", false)
+	if err != nil || f != "qcow2" {
+		t.Errorf("non-strict = %q, %q, %v", p, f, err)
+	}
+	os.Remove(dir + "/disk.qcow2")
+	p, f, err = diskSpec(m, dir, "qcow2", false)
+	if err != nil || f != "raw" || p != dir+"/disk.img" {
+		t.Errorf("non-strict fallback = %q, %q, %v", p, f, err)
 	}
 }
 
