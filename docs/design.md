@@ -1,0 +1,151 @@
+# dockervm design
+
+## Goals
+
+1. Input: any `Dockerfile` or existing Docker image reference.
+2. Output: a tiny bootable VM image with a **configurable virtual disk size**.
+3. Targets:
+   - local QEMU/KVM (`dockervm run`),
+   - **Nomad** (scheduling VMs as tasks),
+   - **Proxmox VE** (import as a real VM).
+4. Builds must run **without root** on the build host (no mounts, no loop devices).
+
+Non-goals (for now): running Docker *inside* the VM, live migration, GPU passthrough,
+Windows images, daemonless image builds (skopeo/umoci support is a possible later addition).
+
+## Pipeline
+
+```
+┌──────────────┐   docker build / pull    ┌───────────────┐
+│ Dockerfile   │ ───────────────────────► │ Docker image  │
+│ or image ref │                          └──────┬────────┘
+└──────────────┘                                 │
+                          ┌──────────────────────┴─────────────────┐
+                          │ docker export (rootfs tar)             │ docker inspect
+                          │                                        │ (entrypoint/cmd/env/workdir/user)
+                          ▼                                        ▼
+                  ┌───────────────┐                      ┌──────────────────┐
+                  │ rootfs dir    │ ◄── inject ───────── │ /dockervm/       │
+                  │               │   dockervm-init      │ config.json      │
+                  │               │   (static PID 1)     │ dockervm-init    │
+                  └───────┬───────┘                      └──────────────────┘
+                          │ mkfs.ext4 -d <rootfs> -E offset=... (no root needed)
+                          ▼
+┌──────────────────────────────────────────────────────────────┐
+│ disk.img (raw, sparse)             total size = --disk-size  │
+│ ┌────────────┬─────────────────────────────────────────────┐ │
+│ │ GPT header │ ESP (FAT32, default 128 MiB)                │ │
+│ │ 1 MiB      │  EFI/BOOT/BOOTX64.EFI   (systemd-boot)      │ │
+│ │            │  vmlinuz                 (kernel)           │ │
+│ │            │  initramfs.img           (optional)         │ │
+│ │            │  loader/loader.conf, loader/entries/*.conf  │ │
+│ ├────────────┼─────────────────────────────────────────────┤ │
+│ │            │ root (ext4) = rest of disk                  │ │
+│ │            │  your image's rootfs + /dockervm/*          │ │
+│ └────────────┴─────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────┘
+                          │ qemu-img convert -O qcow2 (optional)
+                          ▼
+              disk.img (raw)  +  disk.qcow2  +  vmlinuz  +  build-manifest.json
+```
+
+## Disk layout
+
+- Sector size 512, all partitions 1 MiB-aligned, GPT.
+- Partition 1: EFI System Partition (type GUID `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`),
+  default 128 MiB (`--esp-size`).
+- Partition 2: Linux filesystem (type GUID `0FC63DAF-8483-4772-8E79-3D69D8477DE4`),
+  fills the remainder of the `--disk-size` disk.
+- Both partition UUIDs are fixed at build time and recorded in the manifest; the kernel
+  cmdline uses `root=PARTUUID=<uuid>` so the image boots regardless of whether the disk
+  appears as `/dev/vda`, `/dev/sda`, etc. (virtio-blk, virtio-scsi, AHCI).
+
+## Boot chain
+
+1. UEFI firmware (OVMF) loads `EFI/BOOT/BOOTX64.EFI` — the UEFI *fallback path*, so no
+   NVRAM/efibootmgr setup is needed on any target (QEMU, Nomad host, Proxmox).
+2. systemd-boot reads `loader/entries/dockervm.conf` and boots the kernel with:
+
+   ```
+   root=PARTUUID=<uuid> rootfstype=ext4 rw rootwait init=/dockervm-init console=ttyS0
+   ```
+
+3. `dockervm-init` (static Go binary, PID 1 inside the VM):
+   - mounts `/proc`, `/sys`, `/dev` (devtmpfs),
+   - reads `/dockervm/config.json` (entrypoint, cmd, env, workdir, user — captured from
+     the Docker image config at build time),
+   - starts the workload as a child process, forwards signals, reaps zombies
+     (tini-style), and powers the VM off when the workload exits.
+
+   Kernel requirement: `virtio_pci`, `virtio_blk` (or the storage driver of the target)
+   and `ext4` **built into the kernel**, or an initramfs providing them
+   (`--initramfs` flag; systemd-boot passes it as `initrd`).
+
+   Direct kernel boot (QEMU `-kernel/-initrd/-append`, no OVMF needed) is supported by
+   `dockervm run` for fast local iteration and by Nomad job generation.
+
+## Why not root on the build host
+
+Every mutation happens on a regular file:
+
+| Step | Tool | Rootless mechanism |
+|---|---|---|
+| create sparse raw disk | Go `truncate` | plain file |
+| partition GPT | `sfdisk disk.img` | operates on files |
+| rootfs ext4 | `mkfs.ext4 -E offset=<bytes> -d <dir> disk.img <blocks>` | `offset=` + `-d` populate |
+| ESP FAT32 | `mkfs.vfat --offset <sector> disk.img <blocks>` | `--offset` |
+| ESP files | `mcopy -i disk.img@@<bytes> ...` | mtools offset syntax |
+| qcow2 | `qemu-img convert` | plain file |
+
+## Targets
+
+### Local QEMU/KVM
+
+`dockervm run out/` builds a `qemu-system-x86_64` invocation:
+`-machine q35,accel=kvm -cpu host -m <mem> -smp <n> -drive file=disk.img,format=raw,if=virtio
+-netdev user,id=n0 -device virtio-net-pci,netdev=n0 -nographic`, booting either via OVMF
+(`--firmware`) or direct kernel boot (default, fastest).
+
+### Nomad
+
+`dockervm nomad` generates a job using the built-in `raw_exec` driver (no plugin
+required; needs `driver.raw_exec.enabled = true` on clients) that downloads the image
+via an `artifact` stanza and execs QEMU with the same argument construction as
+`dockervm run`. A community `qemu` task driver can be targeted instead — the generator
+keeps the QEMU argv in one place so both are easy to emit.
+
+### Proxmox VE
+
+`dockervm proxmox` generates an idempotent import script:
+`qm create` (q35, OVMF, virtio-scsi-single, serial console) → `qm importdisk` with the
+qcow2/raw image → attach as scsi0 → add efidisk → `qm start`. Because the kernel cmdline
+uses `root=PARTUUID`, the disk controller choice on Proxmox does not affect booting.
+
+## Repository layout
+
+```
+cmd/dockervm/        CLI: build, run, nomad, proxmox
+cmd/dockervm-init/   static PID-1 init injected into the VM
+internal/
+  size/              human-readable size parsing (512M, 2G, ...)
+  disk/              partition layout math + image construction (sfdisk/mkfs/mtools)
+  runner/            external command execution (real + recording mock for tests)
+  docker/            build/pull/export/inspect via the docker CLI
+  boot/              ESP population, systemd-boot entries, kernel detection
+  initconfig/        /dockervm/config.json schema
+  manifest/          build-manifest.json schema
+  qemu/              QEMU argv construction
+  nomad/             Nomad job generation
+  proxmox/           Proxmox import script generation
+```
+
+Zero external Go module dependencies (stdlib only).
+
+## Open questions / future work
+
+- Daemonless builds (skopeo + umoci) for rootless/CI environments without a Docker daemon.
+- Generating a minimal initramfs in pure Go (newc writer) so modular distro kernels work
+  out of the box.
+- Firmware-assisted secure boot / UKI packaging (single signed EFI binary per VM).
+- virtio-fs instead of a block rootfs for faster builds and smaller images.
+- ARM64 (aarch64) target support.
