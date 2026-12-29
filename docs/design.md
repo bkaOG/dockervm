@@ -127,6 +127,7 @@ uses `root=PARTUUID`, the disk controller choice on Proxmox does not affect boot
 cmd/dockervm/        CLI: build, run, nomad, proxmox
 cmd/dockervm-init/   static PID-1 init injected into the VM
 internal/
+  build/             end-to-end pipeline orchestration
   size/              human-readable size parsing (512M, 2G, ...)
   disk/              partition layout math + image construction (sfdisk/mkfs/mtools)
   runner/            external command execution (real + recording mock for tests)
@@ -139,7 +140,24 @@ internal/
   proxmox/           Proxmox import script generation
 ```
 
-Zero external Go module dependencies (stdlib only).
+Zero external Go module dependencies (stdlib only). All external tool
+invocations go through `internal/runner`, which is why the whole pipeline is
+unit-testable without Docker/QEMU installed.
+
+## Rootfs extraction and file ownership
+
+`docker export` produces a tar of the flattened container filesystem. The
+pipeline unpacks it with the system `tar` in one of three modes
+(`--extraction`):
+
+- `root` — `tar --same-owner --numeric-owner` (when building as root);
+- `fakeroot` — extraction under `fakeroot -s <state>`, then `mkfs.ext4 -d`
+  under `fakeroot -i <state>` so the ownership recorded by fakeroot lands in
+  the ext4 inodes (rootless, recommended);
+- `plain` — no ownership preservation; every file belongs to the build user.
+  The manifest records `ownershipPreserved: false` and a warning.
+
+`auto` (default) picks root → fakeroot → plain based on what is available.
 
 ## Open questions / future work
 

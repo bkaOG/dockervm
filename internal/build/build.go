@@ -1,0 +1,398 @@
+// Package build orchestrates the full Dockerfile/image → VM image pipeline.
+package build
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/bkaOG/dockervm/internal/boot"
+	"github.com/bkaOG/dockervm/internal/disk"
+	"github.com/bkaOG/dockervm/internal/docker"
+	"github.com/bkaOG/dockervm/internal/initconfig"
+	"github.com/bkaOG/dockervm/internal/manifest"
+	"github.com/bkaOG/dockervm/internal/runner"
+	"github.com/bkaOG/dockervm/internal/size"
+)
+
+// ExtractionMode controls how the exported rootfs tar is unpacked.
+type ExtractionMode string
+
+const (
+	// ExtractionAuto picks root, fakeroot, or plain based on the environment.
+	ExtractionAuto ExtractionMode = "auto"
+	// ExtractionRoot extracts with tar --same-owner (requires root).
+	ExtractionRoot ExtractionMode = "root"
+	// ExtractionFakeroot extracts under fakeroot and replays the recorded
+	// ownership into mkfs.ext4 (rootless, recommended).
+	ExtractionFakeroot ExtractionMode = "fakeroot"
+	// ExtractionPlain extracts without preserving ownership (rootless
+	// fallback; all files end up owned by the build user).
+	ExtractionPlain ExtractionMode = "plain"
+)
+
+// Options configures one pipeline run.
+type Options struct {
+	// Exactly one of Dockerfile or Image must be set.
+	Dockerfile string
+	ContextDir string // build context; defaults to the Dockerfile's directory
+	Image      string // existing image reference
+	Tag        string // tag applied when building from a Dockerfile
+
+	OutputDir string
+	DiskSize  int64    // total virtual disk size in bytes
+	ESPSize   int64    // EFI system partition size in bytes
+	Formats   []string // subset of {"raw", "qcow2"}
+
+	KernelPath      string // explicit kernel; empty = autodetect
+	InitramfsPath   string // optional initramfs
+	SystemdBootPath string // explicit systemd-bootx64.efi; empty = autodetect
+	InitBinaryPath  string // dockervm-init binary; empty = autodetect
+	ExtraCmdline    []string
+
+	Extraction ExtractionMode
+
+	R      runner.Runner
+	Stdout io.Writer // streaming output of docker build/pull
+}
+
+// Result summarizes a successful build.
+type Result struct {
+	Manifest *manifest.Manifest
+	ImageRef string
+}
+
+// Run executes the pipeline.
+func Run(ctx context.Context, opts Options) (*Result, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+	r := opts.R
+	if r == nil {
+		r = runner.Exec{}
+	}
+
+	tmp, err := os.MkdirTemp("", "dockervm-build-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+
+	dc := &docker.Client{R: r, Stdout: opts.Stdout}
+
+	imageRef, err := ensureImage(ctx, dc, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	imgCfg, err := dc.InspectConfig(ctx, imageRef)
+	if err != nil {
+		return nil, err
+	}
+	initCfg := initconfig.Config{
+		Entrypoint: imgCfg.Entrypoint,
+		Cmd:        imgCfg.Cmd,
+		Env:        imgCfg.Env,
+		WorkingDir: imgCfg.WorkingDir,
+		User:       imgCfg.User,
+	}
+	if err := initCfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	tarPath := filepath.Join(tmp, "rootfs.tar")
+	cleanup, err := dc.ExportRootfs(ctx, imageRef, tarPath)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	rootfsDir := filepath.Join(tmp, "rootfs")
+	mode, fakerootState, warnings, err := extractRootfs(ctx, r, opts.Extraction, tarPath, rootfsDir, tmp)
+	if err != nil {
+		return nil, err
+	}
+
+	initBin, err := findInitBinary(opts.InitBinaryPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := injectRootfs(rootfsDir, initCfg, initBin); err != nil {
+		return nil, err
+	}
+
+	kernelPath, err := boot.FindKernel(opts.KernelPath)
+	if err != nil {
+		return nil, err
+	}
+	systemdBootPath, err := boot.FindSystemdBoot(opts.SystemdBootPath)
+	if err != nil {
+		return nil, err
+	}
+	var initramfsPath string
+	if opts.InitramfsPath != "" {
+		if st, err := os.Stat(opts.InitramfsPath); err != nil || !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("initramfs not found at %s", opts.InitramfsPath)
+		}
+		initramfsPath = opts.InitramfsPath
+	}
+
+	diskUUID, err := disk.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	espUUID, err := disk.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	rootUUID, err := disk.NewUUID()
+	if err != nil {
+		return nil, err
+	}
+	layout, err := disk.ComputeLayout(opts.DiskSize, opts.ESPSize, diskUUID, espUUID, rootUUID)
+	if err != nil {
+		return nil, err
+	}
+
+	cmdline := boot.KernelCmdline(layout.RootPARTUUID(), opts.ExtraCmdline)
+
+	loaderConfPath := filepath.Join(tmp, "loader.conf")
+	if err := os.WriteFile(loaderConfPath, []byte(boot.LoaderConf()), 0o644); err != nil {
+		return nil, err
+	}
+	entryTarget := ""
+	if initramfsPath != "" {
+		entryTarget = boot.ESPInitramfs
+	}
+	entryConfPath := filepath.Join(tmp, "dockervm.conf")
+	if err := os.WriteFile(entryConfPath, []byte(boot.EntryConf(cmdline, entryTarget)), 0o644); err != nil {
+		return nil, err
+	}
+
+	espFiles := []disk.ESPFile{
+		{Source: systemdBootPath, Target: boot.ESPBootX64},
+		{Source: kernelPath, Target: boot.ESPKernel},
+		{Source: loaderConfPath, Target: boot.ESPLoaderConf},
+		{Source: entryConfPath, Target: boot.ESPEntryConf},
+	}
+	if initramfsPath != "" {
+		espFiles = append(espFiles, disk.ESPFile{Source: initramfsPath, Target: boot.ESPInitramfs})
+	}
+
+	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
+		return nil, err
+	}
+	rawPath := filepath.Join(opts.OutputDir, "disk.img")
+	qcow2Path := ""
+	for _, f := range opts.Formats {
+		if f == "qcow2" {
+			qcow2Path = filepath.Join(opts.OutputDir, "disk.qcow2")
+		}
+	}
+
+	builder := &disk.Builder{R: r}
+	if err := builder.Build(ctx, disk.ImageSpec{
+		Path:          rawPath,
+		Layout:        layout,
+		RootfsDir:     rootfsDir,
+		ESPFiles:      espFiles,
+		QCOW2Path:     qcow2Path,
+		FakerootState: fakerootState,
+	}); err != nil {
+		return nil, err
+	}
+
+	files := map[string]string{"raw": "disk.img", "kernel": "vmlinuz"}
+	if err := copyFile(kernelPath, filepath.Join(opts.OutputDir, "vmlinuz")); err != nil {
+		return nil, fmt.Errorf("copy kernel: %w", err)
+	}
+	if initramfsPath != "" {
+		if err := copyFile(initramfsPath, filepath.Join(opts.OutputDir, "initramfs.img")); err != nil {
+			return nil, fmt.Errorf("copy initramfs: %w", err)
+		}
+		files["initramfs"] = "initramfs.img"
+	}
+	if qcow2Path != "" {
+		files["qcow2"] = "disk.qcow2"
+	}
+
+	m := &manifest.Manifest{
+		CreatedAt:          time.Now().UTC(),
+		SourceImage:        imageRef,
+		DiskSizeBytes:      layout.TotalBytes,
+		ESPBytes:           layout.ESPBytes,
+		Formats:            opts.Formats,
+		Files:              files,
+		RootPARTUUID:       layout.RootPARTUUID(),
+		KernelCmdline:      cmdline,
+		OwnershipPreserved: mode != ExtractionPlain,
+		Warnings:           warnings,
+	}
+	if err := manifest.Save(opts.OutputDir, m); err != nil {
+		return nil, err
+	}
+	return &Result{Manifest: m, ImageRef: imageRef}, nil
+}
+
+func (o Options) validate() error {
+	if (o.Dockerfile == "") == (o.Image == "") {
+		return fmt.Errorf("exactly one of Dockerfile or Image must be set")
+	}
+	if o.OutputDir == "" {
+		return fmt.Errorf("OutputDir is required")
+	}
+	if o.DiskSize <= 0 {
+		return fmt.Errorf("DiskSize must be positive")
+	}
+	if o.ESPSize <= 0 {
+		return fmt.Errorf("ESPSize must be positive")
+	}
+	if len(o.Formats) == 0 {
+		return fmt.Errorf("at least one output format is required")
+	}
+	for _, f := range o.Formats {
+		if f != "raw" && f != "qcow2" {
+			return fmt.Errorf("unknown format %q (want raw or qcow2)", f)
+		}
+	}
+	return nil
+}
+
+func ensureImage(ctx context.Context, dc *docker.Client, opts Options) (string, error) {
+	if opts.Image != "" {
+		if err := dc.EnsureImage(ctx, opts.Image); err != nil {
+			return "", err
+		}
+		return opts.Image, nil
+	}
+	tag := opts.Tag
+	if tag == "" {
+		tag = "dockervm-build:latest"
+	}
+	contextDir := opts.ContextDir
+	if contextDir == "" {
+		contextDir = filepath.Dir(opts.Dockerfile)
+	}
+	if err := dc.Build(ctx, tag, opts.Dockerfile, contextDir); err != nil {
+		return "", fmt.Errorf("docker build: %w", err)
+	}
+	return tag, nil
+}
+
+// extractRootfs unpacks the exported tar into rootfsDir and returns the
+// effective extraction mode plus an optional fakeroot state file to pass to
+// mkfs.ext4.
+func extractRootfs(ctx context.Context, r runner.Runner, mode ExtractionMode, tarPath, rootfsDir, tmpDir string) (ExtractionMode, string, []string, error) {
+	if mode == "" || mode == ExtractionAuto {
+		switch {
+		case os.Geteuid() == 0:
+			mode = ExtractionRoot
+		case lookPath("fakeroot") != "":
+			mode = ExtractionFakeroot
+		default:
+			mode = ExtractionPlain
+		}
+	}
+	if err := os.MkdirAll(rootfsDir, 0o755); err != nil {
+		return "", "", nil, err
+	}
+	if lookPath("tar") == "" {
+		return "", "", nil, fmt.Errorf("tar binary not found in PATH")
+	}
+
+	var warnings []string
+	statePath := ""
+	var cmd runner.Command
+	switch mode {
+	case ExtractionRoot:
+		cmd = runner.Command{Name: "tar", Args: []string{"-xf", tarPath, "-C", rootfsDir, "--same-owner", "--numeric-owner"}}
+	case ExtractionFakeroot:
+		statePath = filepath.Join(tmpDir, "fakeroot.state")
+		cmd = runner.Command{Name: "fakeroot", Args: []string{"-s", statePath, "tar", "-xf", tarPath, "-C", rootfsDir, "--same-owner", "--numeric-owner"}}
+	case ExtractionPlain:
+		cmd = runner.Command{Name: "tar", Args: []string{"-xf", tarPath, "-C", rootfsDir}}
+		warnings = append(warnings, "rootfs extracted without ownership preservation (all files owned by the build user); install fakeroot or build as root for faithful ownership")
+	default:
+		return "", "", nil, fmt.Errorf("unknown extraction mode %q", mode)
+	}
+	if err := r.Run(ctx, cmd, nil); err != nil {
+		return "", "", nil, fmt.Errorf("extract rootfs: %w", err)
+	}
+	return mode, statePath, warnings, nil
+}
+
+// injectRootfs writes /dockervm/config.json and installs the init binary at
+// /dockervm-init inside the rootfs.
+func injectRootfs(rootfsDir string, cfg initconfig.Config, initBin string) error {
+	if err := initconfig.Write(rootfsDir, cfg); err != nil {
+		return fmt.Errorf("write init config: %w", err)
+	}
+	dest := filepath.Join(rootfsDir, "dockervm-init")
+	if err := copyFile(initBin, dest); err != nil {
+		return fmt.Errorf("install init binary: %w", err)
+	}
+	if err := os.Chmod(dest, 0o755); err != nil {
+		return err
+	}
+	return nil
+}
+
+// findInitBinary locates the dockervm-init binary: explicit flag, next to
+// the running executable, then PATH.
+func findInitBinary(explicit string) (string, error) {
+	if explicit != "" {
+		if st, err := os.Stat(explicit); err == nil && st.Mode().IsRegular() {
+			return explicit, nil
+		}
+		return "", fmt.Errorf("init binary not found at %s", explicit)
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "dockervm-init")
+		if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() {
+			return candidate, nil
+		}
+	}
+	if p, err := exec.LookPath("dockervm-init"); err == nil {
+		return p, nil
+	}
+	return "", fmt.Errorf("dockervm-init binary not found; build it with `make build` or pass --init-binary")
+}
+
+func lookPath(file string) string {
+	p, err := exec.LookPath(file)
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	st, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, st.Mode().Perm())
+}
+
+// Summarize renders a human-readable summary of a build result.
+func (r *Result) Summarize() string {
+	m := r.Manifest
+	var b strings.Builder
+	fmt.Fprintf(&b, "built VM image from %s\n", r.ImageRef)
+	fmt.Fprintf(&b, "  disk size:  %s\n", size.Format(m.DiskSizeBytes))
+	fmt.Fprintf(&b, "  formats:    %s\n", strings.Join(m.Formats, ", "))
+	fmt.Fprintf(&b, "  root=PARTUUID=%s\n", m.RootPARTUUID)
+	if !m.OwnershipPreserved {
+		fmt.Fprintf(&b, "  WARNING: file ownership was not preserved; see manifest warnings\n")
+	}
+	return b.String()
+}
