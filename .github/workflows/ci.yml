@@ -37,7 +37,7 @@ jobs:
       - name: Build standalone binaries (linux/amd64 + linux/arm64)
         run: make dist
       - name: Upload artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: dockervm-dist
           path: dist/
