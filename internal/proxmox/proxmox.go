@@ -22,6 +22,12 @@ type Spec struct {
 	Start     bool
 }
 
+// escapeBash single-quotes a string for safe interpolation into the
+// generated bash script (Go's %q is not bash escaping).
+func escapeBash(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // ImportScript renders a bash script that creates and starts the VM. The
 // kernel cmdline inside the image uses root=PARTUUID, so the virtual disk
 // controller chosen here does not affect booting.
@@ -58,12 +64,12 @@ func ImportScript(s Spec) (string, error) {
 	b.WriteString("# extension (e.g. vm-100-disk-0.qcow2); adjust the --scsi0/--efidisk0 lines below.\n")
 	b.WriteString("set -euo pipefail\n\n")
 	fmt.Fprintf(&b, "VMID=%d\n", s.VMID)
-	fmt.Fprintf(&b, "NAME=%q\n", s.Name)
-	fmt.Fprintf(&b, "STORAGE=%q\n", s.Storage)
-	fmt.Fprintf(&b, "IMAGE=%q\n", s.ImagePath)
+	fmt.Fprintf(&b, "NAME=%s\n", escapeBash(s.Name))
+	fmt.Fprintf(&b, "STORAGE=%s\n", escapeBash(s.Storage))
+	fmt.Fprintf(&b, "IMAGE=%s\n", escapeBash(s.ImagePath))
 	fmt.Fprintf(&b, "MEMORY=%d\n", s.MemoryMiB)
 	fmt.Fprintf(&b, "CORES=%d\n", s.CPUs)
-	fmt.Fprintf(&b, "BRIDGE=%q\n\n", s.Bridge)
+	fmt.Fprintf(&b, "BRIDGE=%s\n\n", escapeBash(s.Bridge))
 
 	b.WriteString(`if qm status "$VMID" &>/dev/null; then
   echo "VM $VMID already exists; refusing to overwrite" >&2

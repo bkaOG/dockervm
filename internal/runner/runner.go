@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -67,7 +68,9 @@ func (e Exec) Run(ctx context.Context, cmd Command, w io.Writer) error {
 	if w != nil {
 		c.Stdout = w
 	}
+	slog.Debug("exec", "cmd", cmd.String())
 	if err := c.Run(); err != nil {
+		slog.Debug("exec failed", "cmd", cmd.String(), "error", err)
 		return fmt.Errorf("%s: %w", cmd, err)
 	}
 	return nil

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 )
 
 // FlagDoc documents one command-line flag and its config file equivalent.
@@ -248,6 +247,3 @@ func RenderJSON(w io.Writer, topic string) error {
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
-
-// ensure strings import is used even if renderers change.
-var _ = strings.TrimSpace

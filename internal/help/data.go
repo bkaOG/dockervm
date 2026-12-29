@@ -22,6 +22,11 @@ var conventions = []string{
 	"SSH requires OpenSSH >= 10.0 on the build host for post-quantum key exchange (mlkem768x25519-sha256). PQ covers key exchange only; signatures remain classical.",
 }
 
+var loggingFlagDocs = []FlagDoc{
+	{"verbose", "bool", "false", "Enable info/debug progress logging to stderr (CLI-only)", ""},
+	{"log-format", "string", "text", "Log format: text or json (CLI-only)", ""},
+}
+
 var commands = []CommandDoc{
 	{
 		Name:  "build",
@@ -303,4 +308,15 @@ var exitCodes = []ExitCodeDoc{
 	{0, "Success"},
 	{1, "Runtime failure (build error, missing tool, manifest problem, QEMU exit code propagated by run)"},
 	{2, "Usage error (invalid flags, missing required arguments, invalid config file, unknown help topic)"},
+}
+
+// init appends the CLI-only diagnostics flags to the commands that accept
+// them, keeping the flag lists in one place.
+func init() {
+	for i := range commands {
+		switch commands[i].Name {
+		case "build", "run", "nomad", "proxmox":
+			commands[i].Flags = append(commands[i].Flags, loggingFlagDocs...)
+		}
+	}
 }

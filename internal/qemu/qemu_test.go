@@ -5,6 +5,21 @@ import (
 	"testing"
 )
 
+// mustArgs renders args or fails the test.
+func mustArgs(t *testing.T, s Spec) []string {
+	t.Helper()
+	args, err := s.Args()
+	if err != nil {
+		t.Fatalf("Args: %v", err)
+	}
+	return args
+}
+
+func joinArgs(t *testing.T, s Spec) string {
+	t.Helper()
+	return strings.Join(mustArgs(t, s), " ")
+}
+
 func TestArgsDirectKernelBoot(t *testing.T) {
 	s := Spec{
 		DiskImage:  "/out/disk.img",
@@ -16,7 +31,7 @@ func TestArgsDirectKernelBoot(t *testing.T) {
 		KVM:        true,
 		Net:        NetSpec{Mode: "bridge", Bridge: "br0"},
 	}
-	args := strings.Join(s.Args(), " ")
+	args := joinArgs(t, s)
 	for _, want := range []string{
 		"-machine q35",
 		"-enable-kvm -cpu host",
@@ -45,7 +60,7 @@ func TestArgsFirmwareBoot(t *testing.T) {
 		CPUs:       1,
 		Net:        NetSpec{Mode: "bridge"},
 	}
-	args := strings.Join(s.Args(), " ")
+	args := joinArgs(t, s)
 	for _, want := range []string{
 		"-drive file=/out/disk.qcow2,format=qcow2,if=virtio",
 		"-bios /usr/share/OVMF/OVMF_CODE.fd",
@@ -64,7 +79,7 @@ func TestArgsFirmwareBoot(t *testing.T) {
 
 func TestArgsNetNone(t *testing.T) {
 	s := Spec{DiskImage: "d.img", Kernel: "k", Cmdline: "c", Net: NetSpec{Mode: "none"}}
-	args := strings.Join(s.Args(), " ")
+	args := joinArgs(t, s)
 	if strings.Contains(args, "-netdev") || strings.Contains(args, "virtio-net") {
 		t.Errorf("net=none must not attach a NIC:\n%s", args)
 	}
@@ -72,7 +87,7 @@ func TestArgsNetNone(t *testing.T) {
 
 func TestArgsDefaults(t *testing.T) {
 	s := Spec{DiskImage: "d.img", Kernel: "k", Cmdline: "c"}
-	args := strings.Join(s.Args(), " ")
+	args := joinArgs(t, s)
 	if !strings.Contains(args, "-m 512 -smp 1") {
 		t.Errorf("default memory/cpus not applied:\n%s", args)
 	}
@@ -90,8 +105,20 @@ func TestArgsDefaults(t *testing.T) {
 
 func TestArgsInitramfs(t *testing.T) {
 	s := Spec{DiskImage: "d.img", Kernel: "k", Initramfs: "i.img", Cmdline: "c"}
-	args := strings.Join(s.Args(), " ")
+	args := joinArgs(t, s)
 	if !strings.Contains(args, "-initrd i.img") {
 		t.Errorf("missing -initrd:\n%s", args)
+	}
+}
+
+func TestArgsNoBootMode(t *testing.T) {
+	// Neither firmware nor kernel configured: must error instead of
+	// emitting a silent -kernel "".
+	s := Spec{DiskImage: "d.img"}
+	if _, err := s.Args(); err == nil {
+		t.Error("expected error when neither Firmware nor Kernel is set")
+	}
+	if _, err := s.CommandLine(); err == nil {
+		t.Error("expected CommandLine error when neither Firmware nor Kernel is set")
 	}
 }

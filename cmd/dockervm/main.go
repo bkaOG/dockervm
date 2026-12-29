@@ -16,6 +16,7 @@ import (
 	"github.com/bkaOG/dockervm/internal/build"
 	"github.com/bkaOG/dockervm/internal/config"
 	"github.com/bkaOG/dockervm/internal/help"
+	"github.com/bkaOG/dockervm/internal/logging"
 	"github.com/bkaOG/dockervm/internal/manifest"
 	"github.com/bkaOG/dockervm/internal/nomad"
 	"github.com/bkaOG/dockervm/internal/proxmox"
@@ -135,6 +136,25 @@ func durationDefault(s string, def time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
+// loggingFlags registers the CLI-only diagnostics flags (--verbose,
+// --log-format) on a command's FlagSet and initializes slog after parsing.
+// These are intentionally not config-file keys.
+type loggingFlags struct {
+	verbose *bool
+	format  *string
+}
+
+func addLoggingFlags(fs *flag.FlagSet) *loggingFlags {
+	return &loggingFlags{
+		verbose: fs.Bool("verbose", false, "enable info/debug progress logging to stderr"),
+		format:  fs.String("log-format", "text", "log format: text or json"),
+	}
+}
+
+func (l *loggingFlags) init() {
+	logging.Init(*l.verbose, *l.format)
+}
+
 // cmdHelp renders versatile help: per-command text help, the config file
 // reference, markdown (--llm for the comprehensive LLM-optimized document),
 // or structured JSON.
@@ -225,6 +245,7 @@ func cmdBuild(args []string) int {
 	b := cfg.Build
 
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
+	logFlags := addLoggingFlags(fs)
 	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
 	dockerfile := fs.String("f", b.Dockerfile, "Dockerfile to build (exactly one of -f/--image)")
 	image := fs.String("image", b.Image, "existing image reference to convert")
@@ -270,6 +291,7 @@ func cmdBuild(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
+	logFlags.init()
 
 	if *output == "" {
 		fmt.Fprintln(os.Stderr, "build: -o output directory is required")
@@ -398,6 +420,7 @@ func cmdRun(args []string) int {
 	r := cfg.Run
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	logFlags := addLoggingFlags(fs)
 	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
 	memory := fs.Int("memory", intDefault(r.Memory, 512), "RAM in MiB")
 	cpus := fs.Int("cpus", intDefault(r.CPUs, 1), "number of vCPUs")
@@ -412,6 +435,7 @@ func cmdRun(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
+	logFlags.init()
 	if fs.NArg() != 1 {
 		fs.Usage()
 		return 2
@@ -481,8 +505,18 @@ func cmdRun(args []string) int {
 		}
 	}
 
-	fmt.Fprintf(os.Stderr, "run: %s\n", qs.CommandLine())
-	c := exec.Command(qs.BinaryName(), qs.Args()...)
+	cmdline, err := qs.CommandLine()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	qargs, err := qs.Args()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "run: %s\n", cmdline)
+	c := exec.Command(qs.BinaryName(), qargs...)
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
@@ -508,6 +542,7 @@ func cmdNomad(args []string) int {
 	n := cfg.Nomad
 
 	fs := flag.NewFlagSet("nomad", flag.ExitOnError)
+	logFlags := addLoggingFlags(fs)
 	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
 	artifactURL := fs.String("artifact-url", n.ArtifactURL, "HTTP(S) URL serving the disk image (required)")
 	artifactChecksum := fs.String("artifact-checksum", n.ArtifactChecksum, "Nomad artifact checksum for the disk image, e.g. md5:... or sha256:...")
@@ -530,6 +565,7 @@ func cmdNomad(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
+	logFlags.init()
 	if fs.NArg() != 1 {
 		fs.Usage()
 		return 2
@@ -615,6 +651,7 @@ func cmdProxmox(args []string) int {
 	p := cfg.Proxmox
 
 	fs := flag.NewFlagSet("proxmox", flag.ExitOnError)
+	logFlags := addLoggingFlags(fs)
 	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
 	vmid := fs.Int("vmid", intDefault(p.VMID, 0), "Proxmox VM ID (required)")
 	name := fs.String("name", p.Name, "VM name (default: dockervm-<image>)")
@@ -629,6 +666,7 @@ func cmdProxmox(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
+	logFlags.init()
 	if fs.NArg() != 1 {
 		fs.Usage()
 		return 2

@@ -181,6 +181,11 @@ func TestBuilderErrorPropagates(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when sfdisk fails")
 	}
+	// The partial image must be removed so a failed build never leaves a
+	// bootable-looking artifact behind.
+	if _, statErr := os.Stat(imgPath); !os.IsNotExist(statErr) {
+		t.Errorf("partial image should be removed on failure, stat err = %v", statErr)
+	}
 	// No further commands should run after the failure.
 	for _, c := range fake.Calls[1:] {
 		if c.Name == "mkfs.ext4" || c.Name == "mkfs.vfat" {

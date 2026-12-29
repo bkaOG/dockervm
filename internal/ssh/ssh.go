@@ -1,12 +1,16 @@
 // Package ssh installs an OpenSSH server into a VM image with post-quantum
-// key exchange: the sshd binary (and sshd-session, split out in OpenSSH 10)
-// plus their shared-library closure, host keys generated at build time via
-// ssh-keygen, a generated sshd_config preferring the hybrid post-quantum
-// KEX mlkem768x25519-sha256, and authorized keys for root login.
+// key exchange: the sshd binary (plus sshd-session on OpenSSH >= 10, where
+// it was split out of the listener) and their shared-library closure, host
+// keys generated at build time via ssh-keygen, a generated sshd_config with
+// post-quantum KEX preferred, and authorized keys for root login.
 //
-// Post-quantum support requires OpenSSH >= 10.0 on the build host. The PQ
-// protection covers key exchange (session confidentiality against
-// harvest-now-decrypt-later); authentication signatures remain classical.
+// Post-quantum facts (openssh.org/pq.html): sntrup761x25519-sha512 exists
+// since OpenSSH 9.0 (default since then); mlkem768x25519-sha256 was added in
+// 9.9 and became the default in 10.0; 10.1 warns on non-PQ connections. The
+// PQ protection covers key exchange only; authentication signatures remain
+// classical. The generated config is version-aware: mlkem is only listed
+// when the host sshd supports it (>= 9.9), and sshd-session is only required
+// on >= 10.0.
 package ssh
 
 import (
@@ -33,14 +37,41 @@ const (
 	// GuestAuthorizedKeys is where root's authorized keys live inside the VM.
 	GuestAuthorizedKeys = "/root/.ssh/authorized_keys"
 
-	// minMajorVersion is the minimum OpenSSH major version with the
-	// mlkem768x25519-sha256 post-quantum key exchange.
-	minMajorVersion = 10
+	// minMajorVersion is the minimum OpenSSH major version with any
+	// post-quantum key exchange (sntrup761x25519-sha512, since 9.0).
+	minMajorVersion = 9
+	// mlkemMinorVersion is the minimum minor version on major 9 with
+	// mlkem768x25519-sha256 (added in 9.9, default since 10.0).
+	mlkemMinorVersion = 9
+	// sessionMajorVersion is the minimum major version where sshd-session
+	// was split out of the sshd listener (10.0).
+	sessionMajorVersion = 10
 )
 
 // PQKexAlgorithms lists the key exchange algorithms written into
-// sshd_config, post-quantum hybrids first, classical as fallback.
+// sshd_config for hosts with mlkem768x25519-sha256 support (>= 9.9):
+// post-quantum hybrids first, classical as fallback.
 const PQKexAlgorithms = "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org"
+
+// PQKexAlgorithmsLegacy lists the algorithms for OpenSSH 9.0–9.8, which
+// have sntrup761 but not mlkem768.
+const PQKexAlgorithmsLegacy = "sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org"
+
+// KexAlgorithms returns the KexAlgorithms value appropriate for the given
+// OpenSSH version: mlkem768 is only listed when the host sshd supports it
+// (>= 9.9), because sshd rejects unknown algorithm names at startup.
+func KexAlgorithms(major, minor int) string {
+	if major > 9 || (major == 9 && minor >= mlkemMinorVersion) || major >= sessionMajorVersion {
+		return PQKexAlgorithms
+	}
+	return PQKexAlgorithmsLegacy
+}
+
+// NeedsSession reports whether this OpenSSH version has the sshd-session
+// binary split out of the listener (>= 10.0).
+func NeedsSession(major int) bool {
+	return major >= sessionMajorVersion
+}
 
 // FindSSHD locates the sshd binary on the build host. Unlike dropbear, sshd
 // may be dynamically linked; its library closure is copied into the image.
@@ -138,21 +169,21 @@ func ParseVersion(output string) (major, minor int, err error) {
 }
 
 // CheckVersion runs sshd -V and verifies the OpenSSH version supports
-// post-quantum key exchange (>= 10.0). Returns the version string.
-func CheckVersion(ctx context.Context, r runner.Runner, sshdPath string) (string, error) {
+// post-quantum key exchange (>= 9.0). Returns the parsed major/minor version.
+func CheckVersion(ctx context.Context, r runner.Runner, sshdPath string) (major, minor int, err error) {
 	out, err := r.Output(ctx, VersionCommand(sshdPath))
 	if err != nil {
-		return "", fmt.Errorf("detect OpenSSH version: %w", err)
+		return 0, 0, fmt.Errorf("detect OpenSSH version: %w", err)
 	}
-	major, minor, err := ParseVersion(string(out))
+	major, minor, err = ParseVersion(string(out))
 	if err != nil {
-		return "", fmt.Errorf("detect OpenSSH version of %s: %w", sshdPath, err)
+		return 0, 0, fmt.Errorf("detect OpenSSH version of %s: %w", sshdPath, err)
 	}
 	if major < minMajorVersion {
-		return "", fmt.Errorf("OpenSSH %d.%d at %s is too old for post-quantum key exchange: need >= %d.0 (mlkem768x25519-sha256)",
+		return 0, 0, fmt.Errorf("OpenSSH %d.%d at %s is too old for post-quantum key exchange: need >= %d.0 (sntrup761x25519-sha512; mlkem768x25519-sha256 needs >= 9.9)",
 			major, minor, sshdPath, minMajorVersion)
 	}
-	return fmt.Sprintf("%d.%d", major, minor), nil
+	return major, minor, nil
 }
 
 // LDDCommand builds the ldd invocation for a binary.
@@ -213,9 +244,10 @@ func KeygenCommand(keygenPath, keyType string, bits int, outPath string) runner.
 }
 
 // Config renders the sshd_config written into the image. Post-quantum
-// hybrid key exchange is preferred; password auth and root login follow the
-// build configuration.
-func Config(cfg initconfig.SSHConfig) string {
+// hybrid key exchange is preferred (version-aware: mlkem768 only when the
+// host sshd supports it); password auth and root login follow the build
+// configuration.
+func Config(cfg initconfig.SSHConfig, major, minor int) string {
 	port := cfg.Port
 	if port <= 0 {
 		port = 22
@@ -242,14 +274,16 @@ PidFile /run/sshd.pid
 PrintMotd no
 AcceptEnv LANG LC_*
 Subsystem sftp internal-sftp
-`, port, PQKexAlgorithms, permitRoot, passwordAuth)
+`, port, KexAlgorithms(major, minor), permitRoot, passwordAuth)
 }
 
 // InjectOptions configures one SSH installation.
 type InjectOptions struct {
 	SSHDPath        string
-	SSHDSessionPath string
+	SSHDSessionPath string // empty when the host OpenSSH < 10 has no sshd-session
 	KeygenPath      string
+	Major           int
+	Minor           int
 	Config          initconfig.SSHConfig
 	AuthorizedKeys  []string
 }
@@ -266,10 +300,13 @@ type Installer struct {
 func (i *Installer) Inject(ctx context.Context, rootfs string, opts InjectOptions) error {
 	// Binaries, preserving their absolute paths so sshd can re-exec
 	// sshd-session and the dynamic loader finds everything. Ordered for
-	// deterministic command sequences.
+	// deterministic command sequences. The session binary is skipped when
+	// the host OpenSSH predates the 10.0 split (empty path).
 	binaries := []struct{ src, dst string }{
 		{opts.SSHDPath, GuestSSHDPath},
-		{opts.SSHDSessionPath, ""}, // sshd-session keeps its host path inside the guest
+	}
+	if opts.SSHDSessionPath != "" {
+		binaries = append(binaries, struct{ src, dst string }{opts.SSHDSessionPath, ""})
 	}
 	for _, b := range binaries {
 		dst := b.dst
@@ -309,8 +346,8 @@ func (i *Installer) Inject(ctx context.Context, rootfs string, opts InjectOption
 		}
 	}
 
-	// Server config with post-quantum key exchange.
-	if err := os.WriteFile(filepath.Join(rootfs, GuestConfigPath), []byte(Config(opts.Config)), 0o644); err != nil {
+	// Server config with post-quantum key exchange (version-aware).
+	if err := os.WriteFile(filepath.Join(rootfs, GuestConfigPath), []byte(Config(opts.Config, opts.Major, opts.Minor)), 0o644); err != nil {
 		return fmt.Errorf("write sshd_config: %w", err)
 	}
 

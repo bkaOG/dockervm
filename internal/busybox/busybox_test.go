@@ -1,12 +1,18 @@
 package busybox
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/bkaOG/dockervm/internal/runner"
 	"github.com/bkaOG/dockervm/internal/testutil"
 )
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 // writeTestELF writes a minimal ELF64 header with a single program header of
 // the given type, enough for debug/elf to parse.
@@ -71,7 +77,7 @@ func TestInject(t *testing.T) {
 	if err := os.MkdirAll(rootfs, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := Inject(rootfs, bb); err != nil {
+	if err := Inject(rootfs, bb, nil); err != nil {
 		t.Fatalf("Inject: %v", err)
 	}
 
@@ -103,5 +109,46 @@ func TestInject(t *testing.T) {
 	}
 	if st.Mode().Perm()&0o100 == 0 {
 		t.Error("udhcpc script is not executable")
+	}
+}
+
+func TestInjectFilteredApplets(t *testing.T) {
+	dir := t.TempDir()
+	bb := filepath.Join(dir, "busybox")
+	writeTestELF(t, bb, 1)
+	rootfs := filepath.Join(dir, "rootfs")
+	if err := os.MkdirAll(rootfs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Only sh and ip exist in this (simulated) busybox build.
+	available := map[string]bool{"sh": true, "ip": true}
+	if err := Inject(rootfs, bb, available); err != nil {
+		t.Fatalf("Inject: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(rootfs, "bin", "sh")); err != nil {
+		t.Errorf("sh symlink missing: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(rootfs, "sbin", "ip")); err != nil {
+		t.Errorf("ip symlink missing: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(rootfs, "bin", "vi")); !os.IsNotExist(err) {
+		t.Errorf("vi symlink should not exist for a reduced applet set")
+	}
+}
+
+func TestListApplets(t *testing.T) {
+	fake := &runner.Fake{Outputs: map[string][]byte{
+		runner.Command{Name: "/bin/busybox", Args: []string{"--list"}}.String(): []byte("sh\nip\nudhcpc\n\n"),
+	}}
+	set := ListApplets(context.Background(), fake, "/bin/busybox")
+	if set == nil || !set["sh"] || !set["udhcpc"] || set["vi"] {
+		t.Errorf("ListApplets = %v", set)
+	}
+	// Failure → nil (caller falls back to the full curated set).
+	fake = &runner.Fake{Errors: map[string]error{
+		runner.Command{Name: "/bin/busybox", Args: []string{"--list"}}.String(): errString("boom"),
+	}}
+	if set := ListApplets(context.Background(), fake, "/bin/busybox"); set != nil {
+		t.Errorf("expected nil on error, got %v", set)
 	}
 }

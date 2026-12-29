@@ -3,6 +3,7 @@ package build
 import (
 	"context"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,13 @@ import (
 	"github.com/bkaOG/dockervm/internal/runner"
 	"github.com/bkaOG/dockervm/internal/ssh"
 )
+
+// TestMain silences slog output during tests (the pipeline logs phases via
+// slog; tests assert behavior, not log lines).
+func TestMain(m *testing.M) {
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	os.Exit(m.Run())
+}
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -555,8 +563,84 @@ func TestPipelineSSH(t *testing.T) {
 	}
 }
 
-// TestPipelineSSHTooOld verifies that OpenSSH < 10.0 is rejected because it
-// lacks post-quantum key exchange.
+// TestPipelineSSHLegacyVersion verifies OpenSSH 9.6 installs: accepted (PQ
+// via sntrup761), no sshd-session required, and the generated config omits
+// mlkem768 (which that sshd would reject).
+func TestPipelineSSHLegacyVersion(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "vmlinuz")
+	systemdBoot := filepath.Join(tmp, "boot.efi")
+	initBin := filepath.Join(tmp, "dockervm-init")
+	busyboxBin := filepath.Join(tmp, "busybox")
+	sshd := filepath.Join(tmp, "sshd")
+	sshKeygen := filepath.Join(tmp, "ssh-keygen")
+	for _, p := range []string{kernel, systemdBoot, initBin, busyboxBin, sshd, sshKeygen} {
+		writeFile(t, p, "fake-"+filepath.Base(p))
+	}
+
+	var cfgContent string
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img"):                                 []byte(`[{}]`),
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+			ssh.VersionCommand(sshd).String():                                           []byte("OpenSSH_9.6p1\n"),
+			ssh.LDDCommand(sshd).String():                                               []byte("not a dynamic executable\n"),
+		},
+		Hook: func(cmd runner.Command, stdout io.Writer) error {
+			switch cmd.Name {
+			case sshKeygen:
+				for i, a := range cmd.Args {
+					if a == "-f" && i+1 < len(cmd.Args) {
+						if err := os.MkdirAll(filepath.Dir(cmd.Args[i+1]), 0o755); err != nil {
+							return err
+						}
+						return os.WriteFile(cmd.Args[i+1], []byte("KEY"), 0o600)
+					}
+				}
+			case "mkfs.ext4":
+				rootfsDir := cmd.Args[indexOfArg(cmd.Args, "-d")+1]
+				data, _ := os.ReadFile(filepath.Join(rootfsDir, "etc/ssh/sshd_config"))
+				cfgContent = string(data)
+			}
+			return nil
+		},
+	}
+
+	res, err := Run(context.Background(), Options{
+		Image:           "img",
+		OutputDir:       filepath.Join(tmp, "out"),
+		DiskSize:        128 << 20,
+		ESPSize:         32 << 20,
+		Formats:         []string{"raw"},
+		KernelPath:      kernel,
+		SystemdBootPath: systemdBoot,
+		InitBinaryPath:  initBin,
+		BusyboxPath:     busyboxBin,
+		SSH:             true,
+		SSHDPath:        sshd,
+		SSHKeygenPath:   sshKeygen,
+		Extraction:      ExtractionPlain,
+		R:               fake,
+	})
+	if err != nil {
+		t.Fatalf("Run with OpenSSH 9.6: %v", err)
+	}
+	if res.Manifest.SSHServerVersion != "9.6" {
+		t.Errorf("SSHServerVersion = %q, want 9.6", res.Manifest.SSHServerVersion)
+	}
+	if strings.Contains(cfgContent, "mlkem768") || !strings.Contains(cfgContent, "sntrup761x25519-sha512@openssh.com") {
+		t.Errorf("9.6 config should be sntrup761-only:\n%s", cfgContent)
+	}
+	// No sshd-session lookup should have been attempted.
+	for _, c := range fake.Commands() {
+		if strings.Contains(c, "sshd-session") {
+			t.Errorf("unexpected sshd-session command for 9.6: %s", c)
+		}
+	}
+}
+
+// TestPipelineSSHTooOld verifies that OpenSSH < 9.0 is rejected because it
+// has no post-quantum key exchange at all.
 func TestPipelineSSHTooOld(t *testing.T) {
 	tmp := t.TempDir()
 	sshd := filepath.Join(tmp, "sshd")
@@ -567,7 +651,7 @@ func TestPipelineSSHTooOld(t *testing.T) {
 		Outputs: map[string][]byte{
 			cmdKey("docker", "image", "inspect", "img"):                                 []byte(`[{}]`),
 			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
-			ssh.VersionCommand(sshd).String():                                           []byte("OpenSSH_9.6p1\n"),
+			ssh.VersionCommand(sshd).String():                                           []byte("OpenSSH_8.9p1\n"),
 		},
 	}
 	_, err := Run(context.Background(), Options{

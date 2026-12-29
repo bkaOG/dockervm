@@ -144,13 +144,18 @@ falling back, because the artifact URL and the drive path must agree.
 **Boot modes**: by default the all-in-one disk image is booted via OVMF — kernel and
 bootloader live in the image's EFI system partition, so only the disk artifact is
 needed. `--kernel-url` opts into direct kernel boot (no OVMF required on the client,
-faster boot), which downloads the kernel/initramfs as additional artifacts. Artifact
-stanzas carry explicit `destination` file names so downloads always match the QEMU
-argument paths regardless of URL basenames; `--artifact-checksum` adds a Nomad artifact
-checksum for the disk image. Static per-deployment IPs are
-injected as kernel cmdline overrides (`--vm-ip/--vm-gateway/--vm-dns`, requires
-`--kernel-url` for direct kernel boot); otherwise the guest uses DHCP. Service
-discovery uses the VM's LAN IP directly.
+faster boot), which downloads the kernel/initramfs as additional artifacts.
+
+**Artifact paths** (verified against the Nomad docs): artifact stanzas use
+`mode = "file"` with `destination = "local/<name>"`, and QEMU references the same
+`local/<name>` paths relative to the task working directory (the cwd of raw_exec
+tasks). This deliberately avoids `${NOMAD_TASK_DIR}`, whose meaning differs across
+task drivers (hashicorp/nomad#8919), and avoids the default directory-style
+destination, which would nest downloads under a directory named after the file.
+`--artifact-checksum` adds a Nomad artifact checksum for the disk image. Static
+per-deployment IPs are injected as kernel cmdline overrides
+(`--vm-ip/--vm-gateway/--vm-dns`, requires `--kernel-url`); otherwise the guest uses
+DHCP. Service discovery uses the VM's LAN IP directly.
 
 ### Proxmox VE
 
@@ -163,10 +168,12 @@ inside the guest via DHCP or the static address baked into the image.
 
 ## SSH access: OpenSSH with post-quantum key exchange
 
-The guest SSH server is **OpenSSH ≥ 10.0**, not dropbear. Dropbear has no
-post-quantum algorithm support at all; OpenSSH 10.0 added the hybrid key
-exchange `mlkem768x25519-sha256` (ML-KEM-768 per NIST FIPS 203 combined with
-X25519), enabled by default in 10.1.
+The guest SSH server is **OpenSSH ≥ 9.0**, not dropbear. Dropbear has no
+post-quantum algorithm support at all. Version facts (openssh.org/pq.html):
+`sntrup761x25519-sha512` exists since 9.0 (default since then);
+`mlkem768x25519-sha256` was added in **9.9** and became the default in
+**10.0**; 10.1 warns on non-PQ connections; the sshd-session binary was
+split out of the listener in **10.0**.
 
 **Scope of the PQ protection, honestly stated:** it covers **key exchange
 only** — session confidentiality against "harvest now, decrypt later"
@@ -179,31 +186,29 @@ signatures remain classical (ed25519/RSA); post-quantum signature algorithms
 `--ssh` enables SSH. The build then:
 
 1. Locates `sshd` on the build host (`--sshd` to override) and **enforces
-   OpenSSH ≥ 10.0** (`sshd -V`); older versions are rejected with a clear
-   error because they lack the PQ key exchange.
-2. Locates `sshd-session` — OpenSSH 10 split the per-connection binary out of
-   the listener (`--sshd-session` to override; same directory and common
-   libexec paths are searched).
-3. Copies `sshd`, `sshd-session`, and their **entire shared-library closure**
-   (parsed from `ldd`, including the dynamic loader) into the rootfs at the
-   same absolute paths, so the loader and sshd's re-exec of sshd-session
-   work unchanged. This is why the SSH image grows by roughly the size of
-   libcrypto + libc + libsystemd.
+   OpenSSH ≥ 9.0** (`sshd -V`); older versions are rejected because they
+   have no PQ key exchange at all.
+2. On **≥ 10.0 only**, locates `sshd-session` (`--sshd-session` to
+   override); on 9.x no session binary exists and none is copied.
+3. Copies `sshd` (and `sshd-session` when present) plus their **entire
+   shared-library closure** (parsed from `ldd`, including the dynamic
+   loader) into the rootfs at the same absolute paths, so the loader and
+   sshd's re-exec of sshd-session work unchanged.
 4. Generates host keys on the build host via `ssh-keygen` (ed25519 and
    RSA-3072) into `/etc/ssh/`. Keys are per-image: all VMs built from the
    same image share host keys (per-boot generation is future work).
-5. Writes a generated `/etc/ssh/sshd_config`:
+5. Writes a generated, **version-aware** `/etc/ssh/sshd_config` — mlkem768
+   is only listed when the host sshd supports it (≥ 9.9), because sshd
+   rejects unknown algorithm names at startup:
 
    ```
-   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org
+   KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org   # >= 9.9
+   KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org                              # 9.0–9.8
    PermitRootLogin prohibit-password    # or "yes" with --ssh-password-auth
    PasswordAuthentication no            # or "yes" with --ssh-password-auth
    UsePAM no                            # minimal images have no PAM
    Subsystem sftp internal-sftp
    ```
-
-   PQ hybrids are preferred, classical algorithms remain as fallback for
-   older clients.
 6. Ensures the `sshd` privilege-separation user exists in `/etc/passwd`
    (mandatory since OpenSSH 7.5). The privsep directories (`/run/sshd`,
    `/var/empty`) are created at boot by dockervm-init because `/run` is tmpfs.
@@ -242,6 +247,7 @@ internal/
   build/             end-to-end pipeline orchestration
   config/            YAML config file schema, strict loading, discovery
   help/              versatile help data + text/markdown/JSON/LLM renderers
+  logging/           slog setup (levels, text/json formats) for the CLI
   busybox/           static busybox detection + injection (shell, udhcpc script)
   ssh/               OpenSSH injection: sshd + sshd-session + library closure,
                      host keys, PQ sshd_config, version enforcement
@@ -300,6 +306,24 @@ pipeline unpacks it with the system `tar` in one of three modes
   The manifest records `ownershipPreserved: false` and a warning.
 
 `auto` (default) picks root → fakeroot → plain based on what is available.
+
+## Logging
+
+The CLI uses structured logging (`log/slog`, stdlib) via `internal/logging`:
+
+- Diagnostics go to **stderr**; product output (generated job files, import
+  scripts, build summaries) stays on **stdout**.
+- Default level is **Warn** (quiet Unix-style runs); `--verbose` enables
+  Info/Debug, and `--log-format json` emits structured JSON for CI log
+  aggregation. Both are CLI-only flags (not config keys).
+- `internal/runner` logs every external command at Debug level, so
+  `--verbose` shows the exact sfdisk/mkfs/mtools/docker invocations.
+- The build pipeline logs phases (image ensure, export, extraction mode,
+  image construction, completion) at Info and surfaces every manifest
+  warning via `slog.Warn` as well as recording it in the manifest.
+- Inside the VM, `dockervm-init` keeps its dependency-free `logf` but adds
+  an **uptime prefix** (`dockervm-init [+12.3s] ...`) so boot events can be
+  correlated on the serial console.
 
 ## Open questions / future work
 

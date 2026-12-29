@@ -5,10 +5,14 @@
 package busybox
 
 import (
+	"context"
 	"debug/elf"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/bkaOG/dockervm/internal/runner"
 )
 
 // GuestPath is where the busybox binary lives inside the VM.
@@ -129,9 +133,32 @@ func IsStaticELF(path string) (bool, error) {
 	return true, nil
 }
 
+// ListApplets runs `busybox --list` on the build host and returns the set of
+// available applet names. It returns nil when the query fails, in which case
+// callers should fall back to symlinking the full curated set.
+func ListApplets(ctx context.Context, r runner.Runner, busyboxPath string) map[string]bool {
+	out, err := r.Output(ctx, runner.Command{Name: busyboxPath, Args: []string{"--list"}})
+	if err != nil {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			set[name] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
 // Inject installs busybox into the rootfs: the binary at /bin/busybox,
-// applet symlinks in /bin and /sbin, and the udhcpc lease script.
-func Inject(rootfs, busyboxPath string) error {
+// applet symlinks in /bin and /sbin, and the udhcpc lease script. When
+// availableApplets is non-nil, only applets present in that set are
+// symlinked (queried from `busybox --list` by the caller) so builds with a
+// reduced applet set don't get dangling links.
+func Inject(rootfs, busyboxPath string, availableApplets map[string]bool) error {
 	data, err := os.ReadFile(busyboxPath)
 	if err != nil {
 		return fmt.Errorf("read busybox: %w", err)
@@ -145,6 +172,9 @@ func Inject(rootfs, busyboxPath string) error {
 		return fmt.Errorf("install busybox: %w", err)
 	}
 	for _, a := range applets {
+		if availableApplets != nil && !availableApplets[a.name] {
+			continue
+		}
 		dir := filepath.Join(rootfs, a.dir)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err

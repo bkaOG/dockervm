@@ -103,13 +103,16 @@ bin/dockervm proxmox out/nginx --vmid 100 --storage local-lvm > import-proxmox.s
 
 ### SSH access
 
-`--ssh` injects an **OpenSSH ≥ 10.0** server with **post-quantum hybrid key
-exchange** (`mlkem768x25519-sha256`, ML-KEM-768 + X25519) preferred in the
-generated `sshd_config`. Dropbear was evaluated and rejected: it has no
-post-quantum support. Note that PQ here covers key exchange only —
-authentication signatures remain classical. The build copies `sshd`,
-`sshd-session`, and their shared-library closure into the image, generates
-host keys, and `dockervm-init` runs sshd as a supervised background service.
+`--ssh` injects an **OpenSSH ≥ 9.0** server with **post-quantum hybrid key
+exchange** preferred in the generated `sshd_config` (version-aware):
+`sntrup761x25519-sha512` (PQ since 9.0) and `mlkem768x25519-sha256`
+(ML-KEM-768 + X25519, added in 9.9, default since 10.0) — mlkem is only
+listed when the host sshd supports it, because sshd rejects unknown
+algorithms. Dropbear was evaluated and rejected: it has no post-quantum
+support. Note that PQ here covers key exchange only — authentication
+signatures remain classical. The build copies `sshd` (plus `sshd-session`
+on ≥ 10.0) and their shared-library closure into the image, generates host
+keys, and `dockervm-init` runs sshd as a supervised background service.
 
 ```sh
 # Key-based root login (default: password auth disabled)
@@ -168,6 +171,15 @@ dockervm help --llm        # comprehensive LLM-optimized markdown document
 dockervm help --format json | jq .   # structured documentation for tooling
 ```
 
+### Logging
+
+Diagnostics go to stderr; product output (generated jobs/scripts, summaries)
+stays on stdout. Logging uses structured `log/slog`: quiet by default
+(warnings only), `--verbose` enables info/debug progress logs (including
+every external command executed), and `--log-format json` emits structured
+JSON for CI aggregation. Inside the VM, `dockervm-init` logs to the serial
+console with an uptime prefix (`dockervm-init [+12.3s] ...`).
+
 ### How the build works rootlessly
 
 The rootfs is exported with `docker export` and unpacked with `tar`. To
@@ -189,7 +201,7 @@ The build host needs (mostly standard virtualization tooling):
 | Docker (or podman) | build/pull images, export rootfs |
 | tar + fakeroot | rootfs extraction with ownership preserved (rootless) |
 | busybox-static | guest shell + network configuration inside the VM |
-| OpenSSH ≥ 10.0 (`sshd`, `sshd-session`, `ssh-keygen`) | guest SSH server with post-quantum key exchange (`--ssh`); older versions are rejected |
+| OpenSSH ≥ 9.0 (`sshd`, `ssh-keygen`; `sshd-session` on ≥ 10.0) | guest SSH server with post-quantum key exchange (`--ssh`); ML-KEM needs ≥ 9.9, older versions are rejected |
 | openssl | root password hashing (`--root-password[-file]`) |
 | util-linux (`sfdisk`) | GPT partitioning of the image file |
 | e2fsprogs (`mkfs.ext4`) | root filesystem, populated without root via `-d` |

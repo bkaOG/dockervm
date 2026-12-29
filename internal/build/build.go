@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -116,10 +117,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	dc := &docker.Client{R: r, Stdout: opts.Stdout}
 
+	slog.Info("ensuring docker image", "dockerfile", opts.Dockerfile, "image", opts.Image)
 	imageRef, err := ensureImage(ctx, dc, opts)
 	if err != nil {
 		return nil, err
 	}
+	slog.Info("inspecting image config", "image", imageRef)
 
 	imgCfg, err := dc.InspectConfig(ctx, imageRef)
 	if err != nil {
@@ -154,6 +157,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	tarPath := filepath.Join(tmp, "rootfs.tar")
+	slog.Info("exporting root filesystem", "image", imageRef)
 	cleanup, err := dc.ExportRootfs(ctx, imageRef, tarPath)
 	if err != nil {
 		return nil, err
@@ -165,6 +169,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	slog.Info("extracted root filesystem", "mode", mode)
 
 	initBin, err := findInitBinary(opts.InitBinaryPath)
 	if err != nil {
@@ -182,7 +187,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	case bbErr != nil && opts.NetworkMode != "none":
 		return nil, fmt.Errorf("guest networking needs busybox: %w (or build with --network none)", bbErr)
 	case bbErr == nil:
-		if err := busybox.Inject(rootfsDir, bbPath); err != nil {
+		// Only symlink applets the binary actually provides (avoids dangling
+		// links for reduced busybox builds); fall back to the full curated
+		// set when the query fails.
+		applets := busybox.ListApplets(ctx, r, bbPath)
+		if err := busybox.Inject(rootfsDir, bbPath, applets); err != nil {
 			return nil, err
 		}
 		busyboxIncluded = true
@@ -199,14 +208,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("SSH requested: %w", err)
 		}
-		version, err := ssh.CheckVersion(ctx, r, sshdPath)
+		major, minor, err := ssh.CheckVersion(ctx, r, sshdPath)
 		if err != nil {
 			return nil, err
 		}
-		sshVersion = version
-		sessionPath, err := ssh.FindSSHDSession(opts.SSHDSessionPath, sshdPath)
-		if err != nil {
-			return nil, err
+		sshVersion = fmt.Sprintf("%d.%d", major, minor)
+		// sshd-session only exists on OpenSSH >= 10 (split from the listener).
+		sessionPath := ""
+		if ssh.NeedsSession(major) {
+			sessionPath, err = ssh.FindSSHDSession(opts.SSHDSessionPath, sshdPath)
+			if err != nil {
+				return nil, err
+			}
 		}
 		keygenPath, err := ssh.FindKeygen(opts.SSHKeygenPath)
 		if err != nil {
@@ -217,6 +230,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			SSHDPath:        sshdPath,
 			SSHDSessionPath: sessionPath,
 			KeygenPath:      keygenPath,
+			Major:           major,
+			Minor:           minor,
 			Config:          initCfg.SSH,
 			AuthorizedKeys:  opts.SSHAuthorizedKeys,
 		}); err != nil {
@@ -312,6 +327,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	builder := &disk.Builder{R: r}
+	slog.Info("building disk image", "path", rawPath, "size", layout.TotalBytes, "esp", layout.ESPBytes)
 	if err := builder.Build(ctx, disk.ImageSpec{
 		Path:          rawPath,
 		Layout:        layout,
@@ -364,6 +380,10 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err := manifest.Save(opts.OutputDir, m); err != nil {
 		return nil, err
 	}
+	for _, w := range warnings {
+		slog.Warn("build warning", "warning", w)
+	}
+	slog.Info("build complete", "output", opts.OutputDir, "image", imageRef)
 	return &Result{Manifest: m, ImageRef: imageRef}, nil
 }
 

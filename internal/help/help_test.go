@@ -156,11 +156,13 @@ func collectYAMLPaths(t reflect.Type, prefix string, out map[string]bool) {
 }
 
 // TestCommandFlagsHaveConfigKeys ensures documented flags map to config keys
-// where a config equivalent exists (all but --config itself and help flags).
+// where a config equivalent exists. CLI-only diagnostics flags (--verbose,
+// --log-format) and the help/version commands are exempt.
 func TestCommandFlagsHaveConfigKeys(t *testing.T) {
+	cliOnly := map[string]bool{"config": true, "verbose": true, "log-format": true}
 	for _, c := range commands {
 		for _, f := range c.Flags {
-			if f.Name == "config" || c.Name == "help" || c.Name == "version" {
+			if cliOnly[f.Name] || c.Name == "help" || c.Name == "version" {
 				continue
 			}
 			if f.Config == "" {

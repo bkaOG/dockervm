@@ -27,7 +27,7 @@ func TestJobHCLFirmwareBoot(t *testing.T) {
 		`driver = "raw_exec"`,
 		`source      = "https://example.com/images/disk.img"`,
 		`command = "qemu-system-x86_64"`,
-		`"-drive", "file=${NOMAD_TASK_DIR}/disk.img,format=raw,if=virtio"`,
+		`"-drive", "file=local/disk.img,format=raw,if=virtio"`,
 		`"-bios", "/usr/share/OVMF/OVMF_CODE.fd"`,
 		`"-netdev", "bridge,id=net0,br=virbr0"`,
 		"cpu    = 200",
@@ -61,8 +61,8 @@ func TestJobHCLDirectKernelBoot(t *testing.T) {
 	for _, want := range []string{
 		`source      = "https://example.com/vmlinuz"`,
 		`source      = "https://example.com/initramfs.img"`,
-		`"-kernel", "${NOMAD_TASK_DIR}/vmlinuz"`,
-		`"-initrd", "${NOMAD_TASK_DIR}/initramfs.img"`,
+		`"-kernel", "local/vmlinuz"`,
+		`"-initrd", "local/initramfs.img"`,
 		`"-append", "root=PARTUUID=x rw init=/dockervm-init console=ttyS0 dockervm.net=static dockervm.ip=10.0.0.5/24 dockervm.gw=10.0.0.1"`,
 		"format=qcow2",
 		`"-netdev", "bridge,id=net0,br=br0"`,
@@ -105,10 +105,11 @@ func TestJobHCLArtifactDestinations(t *testing.T) {
 	}
 	for _, want := range []string{
 		`source      = "https://cdn.example.com/signed/url?token=abc"`,
-		`destination = "disk.qcow2"`,
-		`destination = "vmlinuz"`,
-		`destination = "initramfs.img"`,
-		"file=${NOMAD_TASK_DIR}/disk.qcow2,format=qcow2",
+		`mode        = "file"`,
+		`destination = "local/disk.qcow2"`,
+		`destination = "local/vmlinuz"`,
+		`destination = "local/initramfs.img"`,
+		"file=local/disk.qcow2,format=qcow2",
 		"# Boot mode: by default the all-in-one disk image is booted via OVMF",
 	} {
 		if !strings.Contains(hcl, want) {

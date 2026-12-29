@@ -23,11 +23,11 @@ func TestImportScript(t *testing.T) {
 		"#!/usr/bin/env bash",
 		"set -euo pipefail",
 		"VMID=100",
-		`NAME="dockervm-nginx"`,
-		`IMAGE="/root/disk.qcow2"`,
+		`NAME='dockervm-nginx'`,
+		`IMAGE='/root/disk.qcow2'`,
 		"MEMORY=1024",
 		"CORES=2",
-		`BRIDGE="vmbr1"`,
+		`BRIDGE='vmbr1'`,
 		"qm create",
 		"--bios ovmf",
 		"--machine q35",
@@ -68,7 +68,7 @@ func TestImportScriptDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ImportScript: %v", err)
 	}
-	for _, want := range []string{`STORAGE="local-lvm"`, "MEMORY=512", "CORES=1", `BRIDGE="vmbr0"`} {
+	for _, want := range []string{`STORAGE='local-lvm'`, "MEMORY=512", "CORES=1", `BRIDGE='vmbr0'`} {
 		if !strings.Contains(script, want) {
 			t.Errorf("default missing %q:\n%s", want, script)
 		}

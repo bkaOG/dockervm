@@ -38,12 +38,21 @@ type Builder struct {
 
 // Build creates the raw image (sparse file), partitions it, creates and
 // populates both filesystems, copies the ESP files, and optionally converts
-// to qcow2. No step requires root.
-func (b *Builder) Build(ctx context.Context, spec ImageSpec) error {
+// to qcow2. No step requires root. On failure the partial image files are
+// removed so a failed build never leaves a bootable-looking artifact behind.
+func (b *Builder) Build(ctx context.Context, spec ImageSpec) (err error) {
 	l := spec.Layout
 	if l == nil {
 		return fmt.Errorf("nil layout")
 	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(spec.Path)
+			if spec.QCOW2Path != "" {
+				_ = os.Remove(spec.QCOW2Path)
+			}
+		}
+	}()
 
 	f, err := os.OpenFile(spec.Path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {

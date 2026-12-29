@@ -28,12 +28,17 @@ var version = "dev"
 
 const defaultPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// startTime anchors the uptime prefix in log lines so boot events can be
+// correlated on the serial console.
+var startTime = time.Now()
+
 // stopping is set when dockervm-init receives a shutdown signal; the
 // restart policy is then ignored and the VM powers off.
 var stopping atomic.Bool
 
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stdout, "dockervm-init: "+format+"\n", args...)
+	prefix := fmt.Sprintf("dockervm-init [+%.1fs] ", time.Since(startTime).Seconds())
+	fmt.Fprintf(os.Stdout, prefix+format+"\n", args...)
 }
 
 func mountAll() {

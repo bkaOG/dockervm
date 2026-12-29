@@ -62,7 +62,8 @@ const jobTemplate = `job "{{.JobName}}" {
 
       artifact {
         source      = "{{.ArtifactURL}}"
-        destination = "{{.DiskFileName}}"
+        mode        = "file"
+        destination = "local/{{.DiskFileName}}"
 {{- if .ArtifactChecksum}}
         options {
           checksum = "{{.ArtifactChecksum}}"
@@ -72,13 +73,15 @@ const jobTemplate = `job "{{.JobName}}" {
 {{- if .KernelURL}}
       artifact {
         source      = "{{.KernelURL}}"
-        destination = "{{.KernelFileName}}"
+        mode        = "file"
+        destination = "local/{{.KernelFileName}}"
       }
 {{- end}}
 {{- if .InitramfsURL}}
       artifact {
         source      = "{{.InitramfsURL}}"
-        destination = "{{.InitramfsName}}"
+        mode        = "file"
+        destination = "local/{{.InitramfsName}}"
       }
 {{- end}}
 
@@ -95,6 +98,24 @@ const jobTemplate = `job "{{.JobName}}" {
   }
 }
 `
+
+func escapeAll(values []string) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = escapeHCL(v)
+	}
+	return out
+}
+
+// escapeHCL escapes a string for interpolation into a double-quoted HCL
+// string, so user-provided values (job names, URLs) cannot break the
+// generated job file.
+func escapeHCL(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	return s
+}
 
 // JobHCL renders the Nomad job specification.
 func JobHCL(s Spec) (string, error) {
@@ -117,8 +138,13 @@ func JobHCL(s Spec) (string, error) {
 		s.InitramfsName = "initramfs.img"
 	}
 
+	// Artifact paths are relative to the task working directory (the cwd of
+	// raw_exec tasks). Artifact destinations use mode="file" with the same
+	// relative paths, so downloads always land exactly where QEMU expects
+	// them, regardless of URL basenames. This deliberately avoids
+	// ${NOMAD_TASK_DIR}, whose meaning differs across task drivers.
 	qs := qemu.Spec{
-		DiskImage:  "${NOMAD_TASK_DIR}/" + s.DiskFileName,
+		DiskImage:  "local/" + s.DiskFileName,
 		DiskFormat: s.DiskFormat,
 		MemoryMiB:  s.MemoryMiB,
 		CPUs:       s.CPUs,
@@ -126,10 +152,10 @@ func JobHCL(s Spec) (string, error) {
 		Net:        s.Net,
 	}
 	if s.KernelURL != "" {
-		qs.Kernel = "${NOMAD_TASK_DIR}/" + s.KernelFileName
+		qs.Kernel = "local/" + s.KernelFileName
 		qs.Cmdline = strings.Join(append([]string{s.Cmdline}, s.CmdlineExtra...), " ")
 		if s.InitramfsURL != "" {
-			qs.Initramfs = "${NOMAD_TASK_DIR}/" + s.InitramfsName
+			qs.Initramfs = "local/" + s.InitramfsName
 		}
 	} else {
 		qs.Firmware = s.Firmware
@@ -144,6 +170,10 @@ func JobHCL(s Spec) (string, error) {
 		mem = 512
 	}
 
+	args, err := qs.Args()
+	if err != nil {
+		return "", err
+	}
 	tmpl, err := template.New("job").Parse(jobTemplate)
 	if err != nil {
 		return "", err
@@ -153,23 +183,25 @@ func JobHCL(s Spec) (string, error) {
 	b.WriteString("#   driver.raw_exec.enabled = true\n")
 	b.WriteString("# Boot mode: by default the all-in-one disk image is booted via OVMF\n")
 	b.WriteString("# (kernel + bootloader live in the image's EFI system partition), so only\n")
-	b.WriteString("# the disk artifact is needed. Artifact destinations pin the downloaded\n")
-	b.WriteString("# file names to the QEMU arguments below.\n")
+	b.WriteString("# the disk artifact is needed. Artifacts use mode=\"file\" with destinations\n")
+	b.WriteString("# under local/ (relative to the task working directory, which is the cwd of\n")
+	b.WriteString("# raw_exec tasks); QEMU references the same relative paths, so downloads\n")
+	b.WriteString("# always land where QEMU expects them regardless of URL basenames.\n")
 	b.WriteString("# Networking: bridge mode attaches the VM to a LAN bridge on the client\n")
 	b.WriteString("# (qemu-bridge-helper must be permitted to add tap devices); the guest\n")
 	b.WriteString("# configures its LAN IP via DHCP (or a static address baked into the image).\n")
 	if err := tmpl.Execute(&b, map[string]any{
-		"JobName":          s.JobName,
-		"Datacenters":      s.Datacenters,
-		"ArtifactURL":      s.ArtifactURL,
-		"KernelURL":        s.KernelURL,
-		"InitramfsURL":     s.InitramfsURL,
-		"DiskFileName":     s.DiskFileName,
-		"KernelFileName":   s.KernelFileName,
-		"InitramfsName":    s.InitramfsName,
-		"ArtifactChecksum": s.ArtifactChecksum,
+		"JobName":          escapeHCL(s.JobName),
+		"Datacenters":      escapeAll(s.Datacenters),
+		"ArtifactURL":      escapeHCL(s.ArtifactURL),
+		"KernelURL":        escapeHCL(s.KernelURL),
+		"InitramfsURL":     escapeHCL(s.InitramfsURL),
+		"DiskFileName":     escapeHCL(s.DiskFileName),
+		"KernelFileName":   escapeHCL(s.KernelFileName),
+		"InitramfsName":    escapeHCL(s.InitramfsName),
+		"ArtifactChecksum": escapeHCL(s.ArtifactChecksum),
 		"Binary":           qs.BinaryName(),
-		"Args":             qs.Args(),
+		"Args":             args,
 		"CPU":              strconv.Itoa(cpu),
 		"MemoryMiB":        mem,
 	}); err != nil {

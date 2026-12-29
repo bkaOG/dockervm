@@ -49,18 +49,56 @@ func TestCheckVersion(t *testing.T) {
 	key := VersionCommand(sshdPath).String()
 
 	fake := &runner.Fake{Outputs: map[string][]byte{key: []byte("OpenSSH_10.0p2 Debian-1\n")}}
-	v, err := CheckVersion(context.Background(), fake, sshdPath)
+	major, minor, err := CheckVersion(context.Background(), fake, sshdPath)
 	if err != nil {
 		t.Fatalf("CheckVersion: %v", err)
 	}
-	if v != "10.0" {
-		t.Errorf("version = %q, want 10.0", v)
+	if major != 10 || minor != 0 {
+		t.Errorf("version = %d.%d, want 10.0", major, minor)
 	}
 
+	// 9.9 has mlkem768 and is accepted.
+	fake = &runner.Fake{Outputs: map[string][]byte{key: []byte("OpenSSH_9.9p1\n")}}
+	if major, minor, err := CheckVersion(context.Background(), fake, sshdPath); err != nil || major != 9 || minor != 9 {
+		t.Errorf("9.9 should be accepted: %d.%d, %v", major, minor, err)
+	}
+
+	// 9.6 has sntrup761 PQ and is accepted too.
 	fake = &runner.Fake{Outputs: map[string][]byte{key: []byte("OpenSSH_9.6p1\n")}}
-	if _, err := CheckVersion(context.Background(), fake, sshdPath); err == nil ||
+	if _, _, err := CheckVersion(context.Background(), fake, sshdPath); err != nil {
+		t.Errorf("9.6 (sntrup761 PQ) should be accepted: %v", err)
+	}
+
+	// Pre-9.0 has no PQ KEX at all.
+	fake = &runner.Fake{Outputs: map[string][]byte{key: []byte("OpenSSH_8.9p1\n")}}
+	if _, _, err := CheckVersion(context.Background(), fake, sshdPath); err == nil ||
 		!strings.Contains(err.Error(), "too old") {
-		t.Errorf("expected too-old error for OpenSSH 9.6, got %v", err)
+		t.Errorf("expected too-old error for OpenSSH 8.9, got %v", err)
+	}
+}
+
+func TestKexAlgorithms(t *testing.T) {
+	// mlkem768 only when supported (>= 9.9); sntrup761 always (>= 9.0).
+	if got := KexAlgorithms(10, 0); !strings.HasPrefix(got, "mlkem768x25519-sha256,") {
+		t.Errorf("10.0 KexAlgorithms = %q", got)
+	}
+	if got := KexAlgorithms(9, 9); !strings.HasPrefix(got, "mlkem768x25519-sha256,") {
+		t.Errorf("9.9 KexAlgorithms = %q", got)
+	}
+	legacy := KexAlgorithms(9, 6)
+	if strings.Contains(legacy, "mlkem768") || !strings.HasPrefix(legacy, "sntrup761x25519-sha512@openssh.com,") {
+		t.Errorf("9.6 KexAlgorithms = %q, want sntrup761 without mlkem", legacy)
+	}
+	for _, v := range [][2]int{{10, 0}, {9, 9}, {9, 6}} {
+		if !strings.Contains(KexAlgorithms(v[0], v[1]), "curve25519-sha256") {
+			t.Errorf("%d.%d: classical fallback missing", v[0], v[1])
+		}
+	}
+}
+
+func TestNeedsSession(t *testing.T) {
+	if !NeedsSession(10) || NeedsSession(9) {
+		t.Error("NeedsSession: want true for >= 10, false for 9.x")
 	}
 }
 
@@ -101,7 +139,7 @@ func TestParseLDD(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	cfg := Config(initconfig.SSHConfig{Enabled: true, Port: 22})
+	cfg := Config(initconfig.SSHConfig{Enabled: true, Port: 22}, 10, 0)
 	for _, want := range []string{
 		"Port 22",
 		"KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256",
@@ -115,7 +153,13 @@ func TestConfig(t *testing.T) {
 		}
 	}
 
-	pw := Config(initconfig.SSHConfig{Enabled: true, Port: 2222, PasswordAuth: true})
+	// 9.6: no mlkem768 (sshd would reject the unknown algorithm).
+	legacy := Config(initconfig.SSHConfig{Enabled: true}, 9, 6)
+	if strings.Contains(legacy, "mlkem768") || !strings.Contains(legacy, "sntrup761x25519-sha512@openssh.com") {
+		t.Errorf("9.6 config should use sntrup761 only:\n%s", legacy)
+	}
+
+	pw := Config(initconfig.SSHConfig{Enabled: true, Port: 2222, PasswordAuth: true}, 10, 0)
 	for _, want := range []string{"Port 2222", "PermitRootLogin yes", "PasswordAuthentication yes"} {
 		if !strings.Contains(pw, want) {
 			t.Errorf("password-auth config missing %q:\n%s", want, pw)
@@ -197,6 +241,8 @@ func TestInject(t *testing.T) {
 		SSHDPath:        sshd,
 		SSHDSessionPath: session,
 		KeygenPath:      keygen,
+		Major:           10,
+		Minor:           0,
 		Config:          initconfig.SSHConfig{Enabled: true, Port: 22},
 		AuthorizedKeys:  []string{"ssh-ed25519 AAAA test@host"},
 	})
@@ -242,5 +288,64 @@ func TestInject(t *testing.T) {
 	}
 	if !strings.Contains(string(passwd), "sshd:x:110:65534") {
 		t.Errorf("passwd missing sshd privsep user:\n%s", passwd)
+	}
+}
+
+// TestInjectNoSession verifies OpenSSH 9.x installs (no sshd-session binary)
+// skip the session copy and emit a sntrup761-only config.
+func TestInjectNoSession(t *testing.T) {
+	tmp := t.TempDir()
+	rootfs := filepath.Join(tmp, "rootfs")
+	if err := os.MkdirAll(rootfs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sshd := filepath.Join(tmp, "sshd")
+	keygen := filepath.Join(tmp, "ssh-keygen")
+	for _, p := range []string{sshd, keygen} {
+		if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			LDDCommand(sshd).String(): []byte("not a dynamic executable\n"),
+		},
+		Hook: func(cmd runner.Command, stdout io.Writer) error {
+			if cmd.Name == keygen {
+				for i, a := range cmd.Args {
+					if a == "-f" && i+1 < len(cmd.Args) {
+						if err := os.MkdirAll(filepath.Dir(cmd.Args[i+1]), 0o755); err != nil {
+							return err
+						}
+						return os.WriteFile(cmd.Args[i+1], []byte("KEY"), 0o600)
+					}
+				}
+			}
+			return nil
+		},
+	}
+	installer := &Installer{R: fake}
+	err := installer.Inject(context.Background(), rootfs, InjectOptions{
+		SSHDPath:   sshd,
+		KeygenPath: keygen,
+		Major:      9,
+		Minor:      6,
+		Config:     initconfig.SSHConfig{Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Inject: %v", err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(rootfs, "etc/ssh/sshd_config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfg), "mlkem768") || !strings.Contains(string(cfg), "sntrup761") {
+		t.Errorf("9.6 config wrong:\n%s", cfg)
+	}
+	// No LDD call for a session binary should have happened.
+	for _, c := range fake.Calls {
+		if strings.Contains(c.String(), "sshd-session") {
+			t.Errorf("unexpected sshd-session command: %s", c.String())
+		}
 	}
 }
