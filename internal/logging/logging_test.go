@@ -1,7 +1,6 @@
 package logging
 
 import (
-	"context"
 	"log/slog"
 	"testing"
 )
@@ -28,18 +27,18 @@ func TestInit(t *testing.T) {
 // suppresses Info/Debug records — normal runs stay quiet, warnings show.
 func TestDefaultLevelIsQuiet(t *testing.T) {
 	Init(false, "text")
-	if slog.Default().Enabled(context.Background(), slog.LevelInfo) {
+	if slog.Default().Enabled(t.Context(), slog.LevelInfo) {
 		t.Error("Info should be disabled without --verbose")
 	}
-	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+	if slog.Default().Enabled(t.Context(), slog.LevelDebug) {
 		t.Error("Debug should be disabled without --verbose")
 	}
-	if !slog.Default().Enabled(context.Background(), slog.LevelWarn) {
+	if !slog.Default().Enabled(t.Context(), slog.LevelWarn) {
 		t.Error("Warn should be enabled by default")
 	}
 
 	Init(true, "text")
-	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+	if !slog.Default().Enabled(t.Context(), slog.LevelDebug) {
 		t.Error("Debug should be enabled with --verbose")
 	}
 }

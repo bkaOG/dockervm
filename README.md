@@ -196,7 +196,7 @@ The build host needs (mostly standard virtualization tooling):
 
 | Tool | Purpose |
 |---|---|
-| Go ≥ 1.22 | build `dockervm` and `dockervm-init` |
+| Go ≥ 1.27 | build `dockervm` and `dockervm-init` |
 | gopkg.in/yaml.v3 | the only Go module dependency (YAML config files); fetched by `go build` |
 | Docker (or podman) | build/pull images, export rootfs |
 | tar + fakeroot | rootfs extraction with ownership preserved (rootless) |
