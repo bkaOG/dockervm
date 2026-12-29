@@ -228,6 +228,8 @@ cmd/dockervm/        CLI: build, run, nomad, proxmox
 cmd/dockervm-init/   static PID-1 init injected into the VM
 internal/
   build/             end-to-end pipeline orchestration
+  config/            YAML config file schema, strict loading, discovery
+  help/              versatile help data + text/markdown/JSON/LLM renderers
   busybox/           static busybox detection + injection (shell, udhcpc script)
   ssh/               OpenSSH injection: sshd + sshd-session + library closure,
                      host keys, PQ sshd_config, version enforcement
@@ -246,9 +248,31 @@ internal/
   proxmox/           Proxmox import script generation
 ```
 
-Zero external Go module dependencies (stdlib only). All external tool
-invocations go through `internal/runner`, which is why the whole pipeline is
-unit-testable without Docker/QEMU installed.
+One external Go module dependency: **gopkg.in/yaml.v3** (YAML config files).
+Everything else is stdlib. All external tool invocations go through
+`internal/runner`, which is why the whole pipeline is unit-testable without
+Docker/QEMU installed.
+
+## Config files and help
+
+Every command accepts `--config FILE` (YAML). Without it, `./dockervm.yaml`
+or `./dockervm.yml` in the current directory is used when present.
+
+- **Precedence**: explicit CLI flags > config file > built-in defaults.
+  Implemented by deriving each flag's default value from the config section,
+  so the standard flag package applies overrides naturally. Booleans and ints
+  in the schema are pointers so an explicit `false`/`0` in the file is
+  respected rather than treated as unset.
+- **Strict parsing**: `yaml.Decoder.KnownFields(true)` rejects unknown fields
+  so typos fail loudly. Empty files are valid (empty config).
+- **Schema**: `internal/config` mirrors every command's options
+  (`build`, `run`, `nomad`, `proxmox` sections). Sizes and durations stay
+  strings (`2G`, `1s`) and are parsed with the same code paths as flags.
+- **Help**: `internal/help` renders one curated data set as per-command text,
+  a config field reference, comprehensive LLM-optimized markdown
+  (`dockervm help --llm`), and structured JSON (`--format json`). A
+  reflection-based test guarantees every YAML field in `internal/config` is
+  documented in the help data (and vice versa).
 
 ## Rootfs extraction and file ownership
 

@@ -14,6 +14,8 @@ import (
 
 	"github.com/bkaOG/dockervm/internal/boot"
 	"github.com/bkaOG/dockervm/internal/build"
+	"github.com/bkaOG/dockervm/internal/config"
+	"github.com/bkaOG/dockervm/internal/help"
 	"github.com/bkaOG/dockervm/internal/manifest"
 	"github.com/bkaOG/dockervm/internal/nomad"
 	"github.com/bkaOG/dockervm/internal/proxmox"
@@ -41,7 +43,7 @@ func main() {
 	case "version", "--version", "-version":
 		fmt.Printf("dockervm %s\n", version)
 	case "help", "--help", "-h":
-		usage()
+		code = cmdHelp(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
 		usage()
@@ -58,10 +60,118 @@ Usage:
   dockervm run    DIR [flags]
   dockervm nomad  DIR --artifact-url URL [flags]   (prints job HCL)
   dockervm proxmox DIR --vmid N [flags]            (prints import script)
+  dockervm help   [command|config] [--format text|markdown|json] [--llm]
   dockervm version
 
-Run "dockervm <command> -h" for command-specific flags.
+All commands accept --config FILE (YAML); values in ./dockervm.yaml are used
+as defaults when present, and explicit flags always override the config file.
+
+Run "dockervm help <command>" for detailed help, "dockervm help config" for
+the config file reference, or "dockervm help --llm" for the complete
+LLM-optimized documentation.
 `, version)
+}
+
+// loadConfigFor pre-scans args for --config and loads the YAML config file.
+// Without an explicit flag, ./dockervm.yaml or ./dockervm.yml is used when
+// present. Returns an empty config when no file applies.
+func loadConfigFor(args []string) (*config.File, string, error) {
+	path := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--config" || a == "-config":
+			if i+1 < len(args) {
+				path = args[i+1]
+			}
+		case strings.HasPrefix(a, "--config=") || strings.HasPrefix(a, "-config="):
+			path = a[strings.Index(a, "=")+1:]
+		}
+	}
+	if path == "" {
+		path = config.Discover()
+	}
+	if path == "" {
+		return &config.File{}, "", nil
+	}
+	f, err := config.Load(path)
+	if err != nil {
+		return nil, path, err
+	}
+	return f, path, nil
+}
+
+// Default helpers: config values become flag defaults; empty/nil means
+// "unset" and the built-in default applies.
+func strDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+func intDefault(v *int, def int) int {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func boolDefault(v *bool, def bool) bool {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func durationDefault(s string, def time.Duration) (time.Duration, error) {
+	if s == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q in config: %w", s, err)
+	}
+	return d, nil
+}
+
+// cmdHelp renders versatile help: per-command text help, the config file
+// reference, markdown (--llm for the comprehensive LLM-optimized document),
+// or structured JSON.
+func cmdHelp(args []string) int {
+	fs := flag.NewFlagSet("help", flag.ExitOnError)
+	format := fs.String("format", "text", "output format: text, markdown, or json")
+	llm := fs.Bool("llm", false, "comprehensive LLM-optimized documentation (implies --format markdown)")
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: dockervm help [command|config] [--format text|markdown|json] [--llm]\n\n")
+		fs.PrintDefaults()
+	}
+	_ = parseInterspersed(fs, args)
+	topic := ""
+	if fs.NArg() > 0 {
+		topic = fs.Arg(0)
+	}
+	formatValue := *format
+	if *llm {
+		formatValue = "markdown"
+	}
+	var err error
+	switch formatValue {
+	case "text":
+		err = help.RenderText(os.Stdout, topic)
+	case "markdown":
+		err = help.RenderMarkdown(os.Stdout, topic, *llm)
+	case "json":
+		err = help.RenderJSON(os.Stdout, topic)
+	default:
+		fmt.Fprintf(os.Stderr, "help: invalid --format %q (want text, markdown, or json)\n", *format)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "help: %v\n", err)
+		return 2
+	}
+	return 0
 }
 
 // parseInterspersed parses args allowing flags and positional arguments to
@@ -104,42 +214,59 @@ func parseInterspersed(fs *flag.FlagSet, args []string) error {
 }
 
 func cmdBuild(args []string) int {
+	cfg, configPath, err := loadConfigFor(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build: %v\n", err)
+		return 2
+	}
+	if configPath != "" {
+		fmt.Fprintf(os.Stderr, "build: using config file %s (explicit flags override config values)\n", configPath)
+	}
+	b := cfg.Build
+
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
-	dockerfile := fs.String("f", "", "Dockerfile to build (exactly one of -f/--image)")
-	image := fs.String("image", "", "existing image reference to convert")
-	output := fs.String("o", "", "output directory (required)")
-	diskSize := fs.String("disk-size", "2G", "total virtual disk size, e.g. 512M, 2G, 10G")
-	espSize := fs.String("esp-size", "128M", "EFI system partition size")
-	formats := fs.String("format", "raw", "output format: raw, qcow2, or both")
-	tag := fs.String("tag", "", "tag for the image built from -f (default dockervm-build:latest)")
-	contextDir := fs.String("context", "", "docker build context (default: Dockerfile directory)")
-	kernel := fs.String("kernel", "", "kernel image path (default: autodetect /boot/vmlinuz-*)")
-	initramfs := fs.String("initramfs", "", "optional initramfs image path")
-	systemdBoot := fs.String("systemd-boot", "", "systemd-bootx64.efi path (default: autodetect)")
-	initBinary := fs.String("init-binary", "", "dockervm-init binary path (default: next to this executable or PATH)")
-	extraCmdline := fs.String("cmdline", "", "extra kernel command line parameters (space separated)")
-	extraction := fs.String("extraction", "auto", "rootfs extraction mode: auto, root, fakeroot, plain")
-	network := fs.String("network", "dhcp", "guest network mode: dhcp (LAN IP via DHCP), static, or none")
-	staticIP := fs.String("ip", "", "static guest IP in CIDR form, e.g. 10.0.0.5/24 (with --network static)")
-	gateway := fs.String("gateway", "", "static guest default gateway")
-	dns := fs.String("dns", "", "static guest DNS servers, comma separated")
-	hostname := fs.String("hostname", "dockervm", "guest hostname")
-	restart := fs.String("restart", "on-failure", "workload restart policy: always, on-failure, or no")
-	maxRetries := fs.Int("restart-max-retries", 0, "maximum restart attempts; 0 = unlimited")
-	backoff := fs.Duration("restart-backoff", time.Second, "base delay between restarts (doubles each attempt, capped at 30s)")
-	busyboxPath := fs.String("busybox", "", "static busybox binary to inject (default: autodetect); provides the guest shell and network tooling")
-	sshEnable := fs.Bool("ssh", false, "enable the OpenSSH server in the guest (requires OpenSSH >= 10.0 on the build host for post-quantum KEX)")
-	sshPort := fs.Int("ssh-port", 22, "SSH port")
-	sshPasswordAuth := fs.Bool("ssh-password-auth", false, "allow password logins over SSH (default: public key only)")
-	sshdPath := fs.String("sshd", "", "sshd binary on the build host (default: autodetect)")
-	sshdSessionPath := fs.String("sshd-session", "", "sshd-session binary (default: autodetect near sshd and in common libexec paths)")
-	sshKeygenPath := fs.String("ssh-keygen", "", "ssh-keygen binary for host key generation (default: autodetect)")
-	rootPassword := fs.String("root-password", "", "root password (hashed into /etc/shadow; prefer --root-password-file to avoid shell history)")
-	rootPasswordFile := fs.String("root-password-file", "", "file containing the root password")
-	var sshKeys stringListFlag
-	fs.Var(&sshKeys, "ssh-authorized-key", "root SSH authorized key (repeatable); prefix with @ to read keys from a file, one per line")
+	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
+	dockerfile := fs.String("f", b.Dockerfile, "Dockerfile to build (exactly one of -f/--image)")
+	image := fs.String("image", b.Image, "existing image reference to convert")
+	output := fs.String("o", b.Output, "output directory (required)")
+	diskSize := fs.String("disk-size", strDefault(b.DiskSize, "2G"), "total virtual disk size, e.g. 512M, 2G, 10G")
+	espSize := fs.String("esp-size", strDefault(b.ESPSize, "128M"), "EFI system partition size")
+	formats := fs.String("format", strDefault(b.Format, "raw"), "output format: raw, qcow2, or both")
+	tag := fs.String("tag", b.Tag, "tag for the image built from -f (default dockervm-build:latest)")
+	contextDir := fs.String("context", b.Context, "docker build context (default: Dockerfile directory)")
+	kernel := fs.String("kernel", b.Kernel, "kernel image path (default: autodetect /boot/vmlinuz-*)")
+	initramfs := fs.String("initramfs", b.Initramfs, "optional initramfs image path")
+	systemdBoot := fs.String("systemd-boot", b.SystemdBoot, "systemd-bootx64.efi path (default: autodetect)")
+	initBinary := fs.String("init-binary", b.InitBinary, "dockervm-init binary path (default: next to this executable or PATH)")
+	extraCmdline := fs.String("cmdline", b.Cmdline, "extra kernel command line parameters (space separated)")
+	extraction := fs.String("extraction", strDefault(b.Extraction, "auto"), "rootfs extraction mode: auto, root, fakeroot, plain")
+	network := fs.String("network", strDefault(b.Network.Mode, "dhcp"), "guest network mode: dhcp (LAN IP via DHCP), static, or none")
+	staticIP := fs.String("ip", b.Network.IP, "static guest IP in CIDR form, e.g. 10.0.0.5/24 (with --network static)")
+	gateway := fs.String("gateway", b.Network.Gateway, "static guest default gateway")
+	dns := fs.String("dns", strings.Join(b.Network.DNS, ","), "static guest DNS servers, comma separated")
+	hostname := fs.String("hostname", strDefault(b.Hostname, "dockervm"), "guest hostname")
+	restart := fs.String("restart", strDefault(b.Restart.Policy, "on-failure"), "workload restart policy: always, on-failure, or no")
+	maxRetries := fs.Int("restart-max-retries", intDefault(b.Restart.MaxRetries, 0), "maximum restart attempts; 0 = unlimited")
+	backoffDefault, err := durationDefault(b.Restart.Backoff, time.Second)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build: %v\n", err)
+		return 2
+	}
+	backoff := fs.Duration("restart-backoff", backoffDefault, "base delay between restarts (doubles each attempt, capped at 30s)")
+	busyboxPath := fs.String("busybox", b.Busybox, "static busybox binary to inject (default: autodetect); provides the guest shell and network tooling")
+	opensslPath := fs.String("openssl", b.OpenSSL, "openssl binary for root password hashing (default: PATH lookup)")
+	sshEnable := fs.Bool("ssh", boolDefault(b.SSH.Enabled, false), "enable the OpenSSH server in the guest (requires OpenSSH >= 10.0 on the build host for post-quantum KEX)")
+	sshPort := fs.Int("ssh-port", intDefault(b.SSH.Port, 22), "SSH port")
+	sshPasswordAuth := fs.Bool("ssh-password-auth", boolDefault(b.SSH.PasswordAuth, false), "allow password logins over SSH (default: public key only)")
+	sshdPath := fs.String("sshd", b.SSH.SSHD, "sshd binary on the build host (default: autodetect)")
+	sshdSessionPath := fs.String("sshd-session", b.SSH.SSHDSession, "sshd-session binary (default: autodetect near sshd and in common libexec paths)")
+	sshKeygenPath := fs.String("ssh-keygen", b.SSH.SSHKeygen, "ssh-keygen binary for host key generation (default: autodetect)")
+	rootPassword := fs.String("root-password", b.RootPassword, "root password (hashed into /etc/shadow; prefer --root-password-file to avoid shell history)")
+	rootPasswordFile := fs.String("root-password-file", b.RootPasswordFile, "file containing the root password")
+	sshKeys := stringListFlag(b.SSH.AuthorizedKeys)
+	fs.Var(&sshKeys, "ssh-authorized-key", "root SSH authorized key (repeatable, combined with config keys); prefix with @ to read keys from a file, one per line")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: dockervm build (-f Dockerfile | --image REF) -o DIR [flags]\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: dockervm build (-f Dockerfile | --image REF) -o DIR [flags]\n\nConfig file: dockervm.yaml (section \"build\"); explicit flags override config values.\nSee \"dockervm help build\" and \"dockervm help config\".\n\n")
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
@@ -212,6 +339,7 @@ func cmdBuild(args []string) int {
 		SSHAuthorizedKeys: authorizedKeys,
 		RootPassword:      *rootPassword,
 		RootPasswordFile:  *rootPasswordFile,
+		OpenSSLPath:       *opensslPath,
 		Extraction:        build.ExtractionMode(*extraction),
 		Stdout:            os.Stdout,
 	})
@@ -246,17 +374,28 @@ func diskSpec(m *manifest.Manifest, dir string, prefer string) (path, format str
 }
 
 func cmdRun(args []string) int {
+	cfg, configPath, err := loadConfigFor(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return 2
+	}
+	if configPath != "" {
+		fmt.Fprintf(os.Stderr, "run: using config file %s (explicit flags override config values)\n", configPath)
+	}
+	r := cfg.Run
+
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	memory := fs.Int("memory", 512, "RAM in MiB")
-	cpus := fs.Int("cpus", 1, "number of vCPUs")
-	firmware := fs.String("firmware", "", "OVMF firmware path; empty = direct kernel boot (fastest)")
-	kvm := fs.Bool("kvm", true, "use KVM acceleration")
-	net := fs.String("net", "bridge", "network mode: bridge (real LAN IP via the host bridge) or none")
-	bridge := fs.String("bridge", "virbr0", "host bridge for --net bridge (requires qemu-bridge-helper permissions)")
-	shell := fs.Bool("shell", false, "boot into an interactive busybox shell instead of the app (direct kernel boot only)")
-	extra := fs.String("extra-args", "", "extra qemu arguments (space separated)")
+	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
+	memory := fs.Int("memory", intDefault(r.Memory, 512), "RAM in MiB")
+	cpus := fs.Int("cpus", intDefault(r.CPUs, 1), "number of vCPUs")
+	firmware := fs.String("firmware", r.Firmware, "OVMF firmware path; empty = direct kernel boot (fastest)")
+	kvm := fs.Bool("kvm", boolDefault(r.KVM, true), "use KVM acceleration")
+	net := fs.String("net", strDefault(r.Net, "bridge"), "network mode: bridge (real LAN IP via the host bridge) or none")
+	bridge := fs.String("bridge", strDefault(r.Bridge, "virbr0"), "host bridge for --net bridge (requires qemu-bridge-helper permissions)")
+	shell := fs.Bool("shell", boolDefault(r.Shell, false), "boot into an interactive busybox shell instead of the app (direct kernel boot only)")
+	extra := fs.String("extra-args", r.ExtraArgs, "extra qemu arguments (space separated)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: dockervm run DIR [flags]\n\nBridge networking attaches the VM to the host LAN; the guest configures its IP via DHCP (or the static address baked into the image). The host needs an existing bridge and qemu-bridge-helper permitted to add tap devices (e.g. setuid root, or run dockervm as root).\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: dockervm run DIR [flags]\n\nBridge networking attaches the VM to the host LAN; the guest configures its IP via DHCP (or the static address baked into the image). The host needs an existing bridge and qemu-bridge-helper permitted to add tap devices (e.g. setuid root, or run dockervm as root).\nConfig file: dockervm.yaml (section \"run\"). See \"dockervm help run\".\n\n")
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
@@ -345,24 +484,35 @@ func cmdRun(args []string) int {
 }
 
 func cmdNomad(args []string) int {
+	cfg, configPath, err := loadConfigFor(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nomad: %v\n", err)
+		return 2
+	}
+	if configPath != "" {
+		fmt.Fprintf(os.Stderr, "nomad: using config file %s (explicit flags override config values)\n", configPath)
+	}
+	n := cfg.Nomad
+
 	fs := flag.NewFlagSet("nomad", flag.ExitOnError)
-	artifactURL := fs.String("artifact-url", "", "HTTP(S) URL serving the disk image (required)")
-	format := fs.String("format", "raw", "disk image format to reference: raw or qcow2")
-	name := fs.String("name", "", "job name (default: dockervm-<image>)")
-	datacenters := fs.String("datacenters", "dc1", "comma-separated datacenters")
-	memory := fs.Int("memory", 512, "RAM in MiB")
-	cpus := fs.Int("cpus", 1, "number of vCPUs")
-	kvm := fs.Bool("kvm", true, "use KVM acceleration on the client")
-	kernelURL := fs.String("kernel-url", "", "URL of the kernel artifact; set for direct kernel boot instead of OVMF")
-	initramfsURL := fs.String("initramfs-url", "", "URL of the initramfs artifact (with --kernel-url)")
-	firmware := fs.String("firmware", "/usr/share/OVMF/OVMF_CODE.fd", "OVMF path on the Nomad client (when not using --kernel-url)")
-	net := fs.String("net", "bridge", "network mode: bridge (real LAN IP on the client network) or none")
-	bridge := fs.String("bridge", "virbr0", "client bridge for --net bridge")
-	vmIP := fs.String("vm-ip", "", "static guest IP (CIDR) injected via kernel cmdline; requires --kernel-url")
-	vmGW := fs.String("vm-gateway", "", "static guest gateway (with --vm-ip)")
-	vmDNS := fs.String("vm-dns", "", "static guest DNS servers, comma separated (with --vm-ip)")
+	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
+	artifactURL := fs.String("artifact-url", n.ArtifactURL, "HTTP(S) URL serving the disk image (required)")
+	format := fs.String("format", strDefault(n.Format, "raw"), "disk image format to reference: raw or qcow2")
+	name := fs.String("name", n.Name, "job name (default: dockervm-<image>)")
+	datacenters := fs.String("datacenters", strDefault(strings.Join(n.Datacenters, ","), "dc1"), "comma-separated datacenters")
+	memory := fs.Int("memory", intDefault(n.Memory, 512), "RAM in MiB")
+	cpus := fs.Int("cpus", intDefault(n.CPUs, 1), "number of vCPUs")
+	kvm := fs.Bool("kvm", boolDefault(n.KVM, true), "use KVM acceleration on the client")
+	kernelURL := fs.String("kernel-url", n.KernelURL, "URL of the kernel artifact; set for direct kernel boot instead of OVMF")
+	initramfsURL := fs.String("initramfs-url", n.InitramfsURL, "URL of the initramfs artifact (with --kernel-url)")
+	firmware := fs.String("firmware", strDefault(n.Firmware, "/usr/share/OVMF/OVMF_CODE.fd"), "OVMF path on the Nomad client (when not using --kernel-url)")
+	net := fs.String("net", strDefault(n.Net, "bridge"), "network mode: bridge (real LAN IP on the client network) or none")
+	bridge := fs.String("bridge", strDefault(n.Bridge, "virbr0"), "client bridge for --net bridge")
+	vmIP := fs.String("vm-ip", n.VMIP, "static guest IP (CIDR) injected via kernel cmdline; requires --kernel-url")
+	vmGW := fs.String("vm-gateway", n.VMGateway, "static guest gateway (with --vm-ip)")
+	vmDNS := fs.String("vm-dns", n.VMDNS, "static guest DNS servers, comma separated (with --vm-ip)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: dockervm nomad DIR --artifact-url URL [flags]\n\nPrints a Nomad job (raw_exec + QEMU) to stdout.\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: dockervm nomad DIR --artifact-url URL [flags]\n\nPrints a Nomad job (raw_exec + QEMU) to stdout.\nConfig file: dockervm.yaml (section \"nomad\"). See \"dockervm help nomad\".\n\n")
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
@@ -439,17 +589,28 @@ func cmdNomad(args []string) int {
 }
 
 func cmdProxmox(args []string) int {
+	cfg, configPath, err := loadConfigFor(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "proxmox: %v\n", err)
+		return 2
+	}
+	if configPath != "" {
+		fmt.Fprintf(os.Stderr, "proxmox: using config file %s (explicit flags override config values)\n", configPath)
+	}
+	p := cfg.Proxmox
+
 	fs := flag.NewFlagSet("proxmox", flag.ExitOnError)
-	vmid := fs.Int("vmid", 0, "Proxmox VM ID (required)")
-	name := fs.String("name", "", "VM name (default: dockervm-<image>)")
-	storage := fs.String("storage", "local-lvm", "Proxmox storage for the imported disk")
-	imagePath := fs.String("image-path", "", "image path on the Proxmox host (default: image file name)")
-	memory := fs.Int("memory", 512, "RAM in MiB")
-	cpus := fs.Int("cpus", 1, "number of vCPUs")
-	bridge := fs.String("bridge", "vmbr0", "network bridge")
-	start := fs.Bool("start", true, "start the VM after import")
+	fs.String("config", "", "YAML config file (default: ./dockervm.yaml when present)")
+	vmid := fs.Int("vmid", intDefault(p.VMID, 0), "Proxmox VM ID (required)")
+	name := fs.String("name", p.Name, "VM name (default: dockervm-<image>)")
+	storage := fs.String("storage", strDefault(p.Storage, "local-lvm"), "Proxmox storage for the imported disk")
+	imagePath := fs.String("image-path", p.ImagePath, "image path on the Proxmox host (default: image file name)")
+	memory := fs.Int("memory", intDefault(p.Memory, 512), "RAM in MiB")
+	cpus := fs.Int("cpus", intDefault(p.CPUs, 1), "number of vCPUs")
+	bridge := fs.String("bridge", strDefault(p.Bridge, "vmbr0"), "network bridge")
+	start := fs.Bool("start", boolDefault(p.Start, true), "start the VM after import")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: dockervm proxmox DIR --vmid N [flags]\n\nPrints a Proxmox import script to stdout; review it, copy the image to the Proxmox host, then run it there.\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: dockervm proxmox DIR --vmid N [flags]\n\nPrints a Proxmox import script to stdout; review it, copy the image to the Proxmox host, then run it there.\nConfig file: dockervm.yaml (section \"proxmox\"). See \"dockervm help proxmox\".\n\n")
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)

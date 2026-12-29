@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/bkaOG/dockervm/internal/manifest"
 )
@@ -184,5 +185,104 @@ func TestResolveKeys(t *testing.T) {
 	keys, err = resolveKeys(nil)
 	if err != nil || len(keys) != 0 {
 		t.Errorf("empty input = %v, %v", keys, err)
+	}
+}
+
+func TestLoadConfigFor(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "custom.yaml")
+	if err := os.WriteFile(cfgPath, []byte("build:\n  diskSize: 4G\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit --config flag (both forms).
+	for _, args := range [][]string{
+		{"--config", cfgPath},
+		{"--config=" + cfgPath},
+		{"-config", cfgPath},
+	} {
+		cfg, path, err := loadConfigFor(args)
+		if err != nil {
+			t.Fatalf("loadConfigFor(%v): %v", args, err)
+		}
+		if path != cfgPath || cfg.Build.DiskSize != "4G" {
+			t.Errorf("loadConfigFor(%v) = %q, %+v", args, path, cfg.Build)
+		}
+	}
+
+	// Missing explicit file is an error.
+	if _, _, err := loadConfigFor([]string{"--config", filepath.Join(dir, "nope")}); err == nil {
+		t.Error("expected error for missing explicit config")
+	}
+
+	// Discovery: dockervm.yaml in the current directory.
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+	if err := os.WriteFile(filepath.Join(dir, "dockervm.yaml"), []byte("run:\n  memory: 2048\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, path, err := loadConfigFor(nil)
+	if err != nil {
+		t.Fatalf("discovery: %v", err)
+	}
+	if path != "dockervm.yaml" || cfg.Run.Memory == nil || *cfg.Run.Memory != 2048 {
+		t.Errorf("discovery = %q, %+v", path, cfg.Run)
+	}
+}
+
+func TestDefaultHelpers(t *testing.T) {
+	if strDefault("", "x") != "x" || strDefault("y", "x") != "y" {
+		t.Error("strDefault broken")
+	}
+	five := 5
+	if intDefault(nil, 3) != 3 || intDefault(&five, 3) != 5 {
+		t.Error("intDefault broken")
+	}
+	zero := 0
+	if intDefault(&zero, 3) != 0 {
+		t.Error("intDefault must respect explicit zero")
+	}
+	falseValue := false
+	if boolDefault(nil, true) != true || boolDefault(&falseValue, true) != false {
+		t.Error("boolDefault must respect explicit false")
+	}
+	if d, err := durationDefault("", time.Second); err != nil || d != time.Second {
+		t.Errorf("durationDefault empty = %v, %v", d, err)
+	}
+	if d, err := durationDefault("2s", time.Second); err != nil || d != 2*time.Second {
+		t.Errorf("durationDefault 2s = %v, %v", d, err)
+	}
+	if _, err := durationDefault("bogus", time.Second); err == nil {
+		t.Error("expected error for invalid duration")
+	}
+}
+
+// TestFlagPrecedenceMechanism verifies the precedence design: config values
+// become flag defaults, and explicitly passed flags override them.
+func TestFlagPrecedenceMechanism(t *testing.T) {
+	cfgDiskSize := "4G" // from YAML
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	diskSize := fs.String("disk-size", strDefault(cfgDiskSize, "2G"), "")
+	memory := fs.Int("memory", intDefault(nil, 512), "")
+
+	// No explicit flags: config/default values apply.
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if *diskSize != "4G" || *memory != 512 {
+		t.Errorf("defaults = %q, %d; want 4G, 512", *diskSize, *memory)
+	}
+
+	// Explicit flags override config values.
+	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+	diskSize2 := fs2.String("disk-size", strDefault(cfgDiskSize, "2G"), "")
+	if err := fs2.Parse([]string{"--disk-size", "8G"}); err != nil {
+		t.Fatal(err)
+	}
+	if *diskSize2 != "8G" {
+		t.Errorf("override = %q, want 8G", *diskSize2)
 	}
 }

@@ -124,6 +124,47 @@ ssh root@<vm-ip>    # VM is on the LAN via bridge networking
 See [docs/design.md](docs/design.md#ssh-access-openssh-with-post-quantum-key-exchange)
 for the full design, including what PQ does and does not protect.
 
+### YAML config files
+
+Every command accepts `--config FILE`; without it, `./dockervm.yaml` or
+`./dockervm.yml` is used when present. **Precedence: explicit CLI flags >
+config file > built-in defaults.** Unknown fields are rejected (strict
+parsing), so typos fail loudly. All command switches have config equivalents:
+
+```yaml
+# dockervm.yaml
+build:
+  image: nginx:alpine
+  output: out/nginx
+  diskSize: 2G
+  format: both
+  network: { mode: dhcp }
+  restart: { policy: on-failure, maxRetries: 0, backoff: 1s }
+  ssh:
+    enabled: true
+    authorizedKeys: ["ssh-ed25519 AAAA... you@laptop", "@./team-keys.txt"]
+  rootPasswordFile: ./rootpw.txt
+run:    { memory: 512, bridge: virbr0 }
+nomad:  { artifactURL: https://example.com/nginx/disk.img, bridge: br0 }
+proxmox: { vmid: 100, storage: local-lvm }
+```
+
+```sh
+dockervm build                      # everything from dockervm.yaml
+dockervm build --disk-size 4G       # flag overrides the config value
+dockervm build --config other.yaml  # explicit config file
+```
+
+### Help
+
+```sh
+dockervm help              # overview + conventions
+dockervm help build        # per-command help: flags, config keys, examples
+dockervm help config       # full YAML config field reference
+dockervm help --llm        # comprehensive LLM-optimized markdown document
+dockervm help --format json | jq .   # structured documentation for tooling
+```
+
 ### How the build works rootlessly
 
 The rootfs is exported with `docker export` and unpacked with `tar`. To
@@ -141,6 +182,7 @@ The build host needs (mostly standard virtualization tooling):
 | Tool | Purpose |
 |---|---|
 | Go ≥ 1.22 | build `dockervm` and `dockervm-init` |
+| gopkg.in/yaml.v3 | the only Go module dependency (YAML config files); fetched by `go build` |
 | Docker (or podman) | build/pull images, export rootfs |
 | tar + fakeroot | rootfs extraction with ownership preserved (rootless) |
 | busybox-static | guest shell + network configuration inside the VM |
@@ -167,6 +209,8 @@ networking and static-IP overrides), and `proxmox` (import script
 generation), plus the static `dockervm-init` PID 1 with guest network
 configuration (DHCP/static), app restart supervision, and an OpenSSH server
 with post-quantum key exchange (`--ssh`), root password, and authorized keys.
+All commands support YAML config files (`dockervm.yaml`) with flag override
+precedence, and versatile help (`dockervm help`, `--llm`, `--format json`).
 Everything is covered by unit tests that mock the external tool invocations;
 an end-to-end boot test on a real KVM host is the next milestone. See
 [docs/design.md](docs/design.md) for architecture and known limitations.
