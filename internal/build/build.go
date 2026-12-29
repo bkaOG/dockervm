@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bkaOG/dockervm/internal/boot"
+	"github.com/bkaOG/dockervm/internal/busybox"
 	"github.com/bkaOG/dockervm/internal/disk"
 	"github.com/bkaOG/dockervm/internal/docker"
 	"github.com/bkaOG/dockervm/internal/initconfig"
@@ -55,6 +57,17 @@ type Options struct {
 	InitBinaryPath  string // dockervm-init binary; empty = autodetect
 	ExtraCmdline    []string
 
+	// Guest runtime behavior:
+	NetworkMode string   // dhcp (default), static, or none
+	StaticIP    string   // CIDR for static mode, e.g. 10.0.0.5/24
+	Gateway     string   // static mode default gateway
+	DNS         []string // static mode nameservers
+	Hostname    string   // guest hostname; default "dockervm"
+	Restart     string   // always, on-failure (default), or no
+	MaxRetries  int      // restart cap; 0 = unlimited
+	BackoffMs   int64    // base restart backoff; default 1000
+	BusyboxPath string   // explicit busybox; empty = autodetect
+
 	Extraction ExtractionMode
 
 	R      runner.Runner
@@ -70,6 +83,10 @@ type Result struct {
 // Run executes the pipeline.
 func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+	opts.setDefaults()
+	if err := validateRuntimeOpts(opts); err != nil {
 		return nil, err
 	}
 	r := opts.R
@@ -100,6 +117,18 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		Env:        imgCfg.Env,
 		WorkingDir: imgCfg.WorkingDir,
 		User:       imgCfg.User,
+		Hostname:   opts.Hostname,
+		Network: initconfig.NetworkConfig{
+			Mode:    opts.NetworkMode,
+			Address: opts.StaticIP,
+			Gateway: opts.Gateway,
+			DNS:     opts.DNS,
+		},
+		Restart: initconfig.RestartPolicy{
+			Policy:     opts.Restart,
+			MaxRetries: opts.MaxRetries,
+			BackoffMs:  opts.BackoffMs,
+		},
 	}
 	if err := initCfg.Validate(); err != nil {
 		return nil, err
@@ -124,6 +153,23 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 	if err := injectRootfs(rootfsDir, initCfg, initBin); err != nil {
 		return nil, err
+	}
+
+	// busybox provides the guest shell and the network tooling. It is
+	// required unless networking is disabled.
+	busyboxIncluded := false
+	bbPath, bbStatic, bbErr := busybox.Find(opts.BusyboxPath)
+	switch {
+	case bbErr != nil && opts.NetworkMode != "none":
+		return nil, fmt.Errorf("guest networking needs busybox: %w (or build with --network none)", bbErr)
+	case bbErr == nil:
+		if err := busybox.Inject(rootfsDir, bbPath); err != nil {
+			return nil, err
+		}
+		busyboxIncluded = true
+		if !bbStatic {
+			warnings = append(warnings, fmt.Sprintf("busybox at %s is not a static ELF binary; shell and guest networking may fail inside the VM — install busybox-static", bbPath))
+		}
 	}
 
 	kernelPath, err := boot.FindKernel(opts.KernelPath)
@@ -232,11 +278,67 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		KernelCmdline:      cmdline,
 		OwnershipPreserved: mode != ExtractionPlain,
 		Warnings:           warnings,
+		NetworkMode:        opts.NetworkMode,
+		Hostname:           opts.Hostname,
+		RestartPolicy:      opts.Restart,
+		BusyboxIncluded:    busyboxIncluded,
+	}
+	for _, p := range imgCfg.Ports() {
+		m.Ports = append(m.Ports, manifest.Port{Number: p.Number, Proto: p.Proto})
 	}
 	if err := manifest.Save(opts.OutputDir, m); err != nil {
 		return nil, err
 	}
 	return &Result{Manifest: m, ImageRef: imageRef}, nil
+}
+
+// setDefaults applies the default guest runtime behavior.
+func (o *Options) setDefaults() {
+	if o.NetworkMode == "" {
+		o.NetworkMode = "dhcp"
+	}
+	if o.Restart == "" {
+		o.Restart = "on-failure"
+	}
+	if o.Hostname == "" {
+		o.Hostname = "dockervm"
+	}
+	if o.BackoffMs == 0 {
+		o.BackoffMs = 1000
+	}
+}
+
+// validateRuntimeOpts validates the guest networking and restart options.
+func validateRuntimeOpts(o Options) error {
+	switch o.NetworkMode {
+	case "dhcp", "none":
+	case "static":
+		if o.StaticIP == "" {
+			return fmt.Errorf("static networking requires a static IP (CIDR, e.g. 10.0.0.5/24)")
+		}
+		if _, _, err := net.ParseCIDR(o.StaticIP); err != nil {
+			return fmt.Errorf("invalid static IP %q: %w", o.StaticIP, err)
+		}
+		if o.Gateway != "" && net.ParseIP(o.Gateway) == nil {
+			return fmt.Errorf("invalid gateway %q", o.Gateway)
+		}
+		for _, d := range o.DNS {
+			if net.ParseIP(d) == nil {
+				return fmt.Errorf("invalid DNS server %q", d)
+			}
+		}
+	default:
+		return fmt.Errorf("invalid network mode %q (want dhcp, static, or none)", o.NetworkMode)
+	}
+	switch o.Restart {
+	case "always", "on-failure", "no":
+	default:
+		return fmt.Errorf("invalid restart policy %q (want always, on-failure, or no)", o.Restart)
+	}
+	if o.MaxRetries < 0 {
+		return fmt.Errorf("max retries must be >= 0")
+	}
+	return nil
 }
 
 func (o Options) validate() error {

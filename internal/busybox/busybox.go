@@ -1,0 +1,165 @@
+// Package busybox locates a static busybox binary and injects it into a VM
+// rootfs together with applet symlinks and the udhcpc lease script. busybox
+// provides the guest's shell and its network configuration tooling (ip,
+// ifconfig, route, udhcpc).
+package busybox
+
+import (
+	"debug/elf"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// GuestPath is where the busybox binary lives inside the VM.
+const GuestPath = "/bin/busybox"
+
+// UdhcpcScriptPath is where the DHCP lease script lives inside the VM.
+const UdhcpcScriptPath = "/etc/udhcpc/dockervm.script"
+
+// applets is the curated set of busybox applets symlinked into the guest.
+// sh provides the interactive shell; the network applets are used by
+// dockervm-init; the rest are for debugging inside the VM.
+var applets = []struct {
+	name string
+	dir  string
+}{
+	{"sh", "/bin"}, {"bash", "/bin"}, {"ash", "/bin"},
+	{"ls", "/bin"}, {"cat", "/bin"}, {"echo", "/bin"}, {"cp", "/bin"},
+	{"mv", "/bin"}, {"rm", "/bin"}, {"mkdir", "/bin"}, {"ln", "/bin"},
+	{"chmod", "/bin"}, {"chown", "/bin"}, {"ps", "/bin"}, {"top", "/bin"},
+	{"kill", "/bin"}, {"sleep", "/bin"}, {"env", "/bin"}, {"id", "/bin"},
+	{"which", "/bin"}, {"vi", "/bin"}, {"less", "/bin"}, {"head", "/bin"},
+	{"tail", "/bin"}, {"grep", "/bin"}, {"find", "/bin"}, {"tar", "/bin"},
+	{"gzip", "/bin"}, {"df", "/bin"}, {"free", "/bin"}, {"dmesg", "/bin"},
+	{"hostname", "/bin"}, {"ping", "/bin"}, {"wget", "/bin"}, {"nc", "/bin"},
+	{"netstat", "/bin"}, {"nslookup", "/bin"}, {"mount", "/bin"},
+	{"umount", "/bin"}, {"date", "/bin"}, {"true", "/bin"}, {"false", "/bin"},
+	{"ip", "/sbin"}, {"ifconfig", "/sbin"}, {"route", "/sbin"},
+	{"udhcpc", "/sbin"}, {"ifup", "/sbin"}, {"ifdown", "/sbin"},
+	{"sysctl", "/sbin"}, {"mdev", "/sbin"},
+}
+
+// UdhcpcScript is the busybox udhcpc lease script installed into the guest.
+// udhcpc invokes it with $1 = bound|renew|deconfig and lease data in env vars.
+const UdhcpcScript = `#!/bin/sh
+# dockervm udhcpc lease script (busybox udhcpc protocol)
+case "$1" in
+  bound|renew)
+    ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+    if [ -n "$router" ]; then
+      set -- $router
+      route del default 2>/dev/null
+      route add default gw "$1" dev "$interface"
+    fi
+    if [ -n "$dns" ]; then
+      : > /etc/resolv.conf
+      for d in $dns; do
+        echo "nameserver $d" >> /etc/resolv.conf
+      done
+    fi
+    ;;
+  deconfig)
+    ifconfig "$interface" 0.0.0.0 down 2>/dev/null
+    ;;
+esac
+exit 0
+`
+
+// Find locates a busybox binary. An explicit path wins; otherwise well-known
+// locations are searched, preferring static binaries.
+func Find(explicit string) (path string, static bool, err error) {
+	if explicit != "" {
+		st, err := os.Stat(explicit)
+		if err != nil || !st.Mode().IsRegular() {
+			return "", false, fmt.Errorf("busybox not found at %s", explicit)
+		}
+		s, err := IsStaticELF(explicit)
+		if err != nil {
+			return explicit, false, nil // unverifiable; caller decides
+		}
+		return explicit, s, nil
+	}
+	candidates := []string{
+		"/usr/lib/initramfs-tools/bin/busybox", // Debian/Ubuntu static busybox
+		"/bin/busybox",
+		"/usr/bin/busybox",
+		"/sbin/busybox",
+		"/usr/sbin/busybox",
+	}
+	for _, c := range candidates {
+		st, err := os.Stat(c)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		s, err := IsStaticELF(c)
+		if err == nil && s {
+			return c, true, nil
+		}
+		if path == "" {
+			path, static = c, false
+		}
+	}
+	if path == "" {
+		return "", false, fmt.Errorf("no busybox found in %v; install busybox-static or pass --busybox", candidates)
+	}
+	return path, static, nil
+}
+
+// IsStaticELF reports whether the file at path is a statically linked ELF
+// binary (no PT_INTERP segment). A non-ELF file returns an error.
+func IsStaticELF(path string) (bool, error) {
+	f, err := elf.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Inject installs busybox into the rootfs: the binary at /bin/busybox,
+// applet symlinks in /bin and /sbin, and the udhcpc lease script.
+func Inject(rootfs, busyboxPath string) error {
+	data, err := os.ReadFile(busyboxPath)
+	if err != nil {
+		return fmt.Errorf("read busybox: %w", err)
+	}
+	binDir := filepath.Join(rootfs, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return err
+	}
+	dest := filepath.Join(rootfs, "bin", "busybox")
+	if err := os.WriteFile(dest, data, 0o755); err != nil {
+		return fmt.Errorf("install busybox: %w", err)
+	}
+	for _, a := range applets {
+		dir := filepath.Join(rootfs, a.dir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		link := filepath.Join(dir, a.name)
+		// Relative symlink so it resolves inside the VM regardless of
+		// mount points: /bin/x -> busybox, /sbin/x -> ../bin/busybox.
+		target := "busybox"
+		if a.dir == "/sbin" {
+			target = "../bin/busybox"
+		}
+		_ = os.Remove(link) // replace any existing file/symlink
+		if err := os.Symlink(target, link); err != nil {
+			return fmt.Errorf("symlink %s: %w", link, err)
+		}
+	}
+	scriptDir := filepath.Join(rootfs, "etc", "udhcpc")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(rootfs, "etc", "udhcpc", "dockervm.script"), []byte(UdhcpcScript), 0o755); err != nil {
+		return fmt.Errorf("install udhcpc script: %w", err)
+	}
+	return nil
+}

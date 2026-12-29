@@ -130,3 +130,29 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 const errNotFound = errString("no such image")
+
+func TestPorts(t *testing.T) {
+	cfg := &ImageConfig{ExposedPorts: map[string]struct{}{
+		"80/tcp":    {},
+		"53/udp":    {},
+		"443/tcp":   {},
+		"bad":       {},
+		"99999/tcp": {},
+		"22/sctp":   {},
+	}}
+	ports := cfg.Ports()
+	want := []Port{{22, "tcp"}, {53, "udp"}, {80, "tcp"}, {443, "tcp"}}
+	if len(ports) != len(want) {
+		t.Fatalf("Ports = %+v, want %+v", ports, want)
+	}
+	for i, p := range want {
+		if ports[i] != p {
+			t.Errorf("Ports[%d] = %+v, want %+v", i, ports[i], p)
+		}
+	}
+
+	empty := &ImageConfig{}
+	if got := empty.Ports(); len(got) != 0 {
+		t.Errorf("empty Ports = %+v", got)
+	}
+}

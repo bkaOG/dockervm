@@ -1,7 +1,15 @@
 // Command dockervm-init is the static PID 1 injected into generated VM
-// images. It mounts the basic filesystems, reads /dockervm/config.json,
-// starts the image's entrypoint/cmd as a child process, forwards signals,
-// reaps orphaned zombies, and powers the VM off when the workload exits.
+// images. It mounts the basic filesystems, configures the guest network,
+// reads /dockervm/config.json, and supervises the image's entrypoint/cmd:
+// restarting it according to the configured restart policy, forwarding
+// signals, reaping orphaned zombies, and powering the VM off when the
+// workload is done.
+//
+// Kernel command line overrides (dockervm.*) take precedence over the
+// baked-in config, e.g.:
+//
+//	dockervm.net=static dockervm.ip=10.0.0.5/24 dockervm.gw=10.0.0.1
+//	dockervm.dns=1.1.1.1 dockervm.hostname=web1 dockervm.shell=1
 package main
 
 import (
@@ -9,9 +17,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"strconv"
-	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/bkaOG/dockervm/internal/initconfig"
 )
@@ -19,6 +27,10 @@ import (
 var version = "dev"
 
 const defaultPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// stopping is set when dockervm-init receives a shutdown signal; the
+// restart policy is then ignored and the VM powers off.
+var stopping atomic.Bool
 
 func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stdout, "dockervm-init: "+format+"\n", args...)
@@ -32,6 +44,7 @@ func mountAll() {
 		{"sysfs", "/sys", "sysfs", ""},
 		{"devtmpfs", "/dev", "devtmpfs", "mode=0755"},
 		{"tmpfs", "/tmp", "tmpfs", "mode=1777"},
+		{"tmpfs", "/run", "tmpfs", "mode=0755"},
 	}
 	for _, m := range mounts {
 		if err := syscall.Mount(m.source, m.target, m.fstype, 0, m.data); err != nil && err != syscall.EBUSY {
@@ -46,11 +59,29 @@ func main() {
 	}
 	mountAll()
 
+	overrides, err := parseCmdline("/proc/cmdline")
+	if err != nil {
+		logf("cannot parse /proc/cmdline: %v", err)
+	}
+
 	cfg, err := initconfig.Load(initconfig.ConfigPath)
 	if err != nil {
 		logf("cannot load %s: %v", initconfig.ConfigPath, err)
 		poweroff(1)
 	}
+	applyOverrides(&cfg, overrides)
+
+	setHostname(cfg.Hostname)
+	ensureHosts(cfg.Hostname)
+	if err := configureNetwork(cfg, overrides); err != nil {
+		logf("network configuration failed: %v", err)
+	}
+
+	if overrides["dockervm.shell"] == "1" {
+		runShell()
+		poweroff(0)
+	}
+
 	argv := cfg.Argv()
 	if len(argv) == 0 {
 		logf("config has neither entrypoint nor cmd; nothing to run")
@@ -62,27 +93,50 @@ func main() {
 		env = append([]string{defaultPath}, env...)
 	}
 
+	var cred *syscall.Credential
+	if cfg.User != "" {
+		cred, err = parseUser(cfg.User)
+		if err != nil {
+			logf("invalid user %q: %v", cfg.User, err)
+			poweroff(1)
+		}
+	}
+
+	for attempt := 1; ; attempt++ {
+		code := runChild(argv, env, cfg.WorkingDir, cred)
+		if stopping.Load() {
+			logf("shutdown requested; not restarting")
+			poweroff(code)
+		}
+		if !shouldRestart(cfg.Restart, code, attempt) {
+			poweroff(code)
+		}
+		delay := restartBackoff(cfg.Restart, attempt)
+		logf("restarting workload in %s (attempt %d)", delay, attempt+1)
+		time.Sleep(delay)
+	}
+}
+
+// runChild starts the workload, forwards signals to its process group,
+// reaps all children (including orphaned grandchildren and the background
+// udhcpc), and returns the workload's exit code.
+func runChild(argv []string, env []string, dir string, cred *syscall.Credential) int {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
-	if cfg.WorkingDir != "" {
-		cmd.Dir = cfg.WorkingDir
+	if dir != "" {
+		cmd.Dir = dir
 	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if cfg.User != "" {
-		cred, err := parseUser(cfg.User)
-		if err != nil {
-			logf("invalid user %q: %v", cfg.User, err)
-			poweroff(1)
-		}
+	if cred != nil {
 		cmd.SysProcAttr.Credential = cred
 	}
 
 	if err := cmd.Start(); err != nil {
 		logf("failed to start %v: %v", argv, err)
-		poweroff(127)
+		return 127
 	}
 	logf("started %v (pid %d)", argv, cmd.Process.Pid)
 
@@ -91,44 +145,83 @@ func main() {
 		syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT,
 		syscall.SIGUSR1, syscall.SIGUSR2,
 	)
+	done := make(chan struct{})
 	go func() {
-		for s := range sigs {
-			if sig, ok := s.(syscall.Signal); ok {
+		for {
+			select {
+			case <-done:
+				return
+			case s := <-sigs:
+				sig, ok := s.(syscall.Signal)
+				if !ok {
+					continue
+				}
+				if sig == syscall.SIGTERM || sig == syscall.SIGINT {
+					stopping.Store(true)
+				}
 				// Negative pid targets the child's process group (Setsid).
 				_ = syscall.Kill(-cmd.Process.Pid, sig)
 			}
 		}
 	}()
+	defer func() {
+		signal.Stop(sigs)
+		close(done)
+	}()
 
-	exitCode := 1
 	for {
 		var ws syscall.WaitStatus
 		pid, err := syscall.Wait4(-1, &ws, 0, nil)
 		if err == syscall.ECHILD {
 			logf("no children left")
-			break
+			return 1
 		}
 		if err == syscall.EINTR {
 			continue
 		}
 		if err != nil {
 			logf("wait4 failed: %v", err)
-			break
+			return 1
 		}
 		if pid == cmd.Process.Pid {
-			exitCode = exitCodeOf(ws)
-			logf("workload exited (code %d)", exitCode)
-			break
+			code := exitCodeOf(ws)
+			logf("workload exited (code %d)", code)
+			return code
 		}
-		// Any other pid is an orphaned grandchild being reaped; keep waiting.
+		// Any other pid is a background child (e.g. udhcpc) or an orphaned
+		// grandchild being reaped; keep waiting.
 	}
-	poweroff(exitCode)
+}
+
+// runShell starts an interactive busybox shell on the console with a
+// controlling terminal (job control, Ctrl-C, etc.). Used when the kernel
+// command line contains dockervm.shell=1.
+func runShell() {
+	shell := "/bin/busybox"
+	if _, err := os.Stat(shell); err != nil {
+		logf("busybox not found at %s; cannot start shell", shell)
+		return
+	}
+	logf("starting interactive shell (dockervm.shell=1)")
+	cmd := exec.Command(shell, "sh")
+	cmd.Env = []string{defaultPath, "HOME=/root", "TERM=linux"}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+		Ctty:    0, // child fd 0 = the serial console
+	}
+	if err := cmd.Run(); err != nil {
+		logf("shell exited: %v", err)
+	}
 }
 
 func hasEnv(env []string, key string) bool {
 	prefix := key + "="
 	for _, e := range env {
-		if strings.HasPrefix(e, prefix) {
+		if len(e) > len(prefix) && e[:len(prefix)] == prefix {
 			return true
 		}
 	}
@@ -144,49 +237,6 @@ func exitCodeOf(ws syscall.WaitStatus) int {
 	default:
 		return 1
 	}
-}
-
-// parseUser resolves "user", "user:group", "uid", or "uid:gid" to a
-// credential. Names are looked up in /etc/passwd and /etc/group inside the
-// VM image. Supplementary groups are not applied.
-func parseUser(spec string) (*syscall.Credential, error) {
-	parts := strings.SplitN(spec, ":", 2)
-	uid, err := lookupID(parts[0], "/etc/passwd")
-	if err != nil {
-		return nil, err
-	}
-	gid := uid
-	if len(parts) == 2 && parts[1] != "" {
-		gid, err = lookupID(parts[1], "/etc/group")
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}, nil
-}
-
-func lookupID(name, file string) (int, error) {
-	if n, err := strconv.Atoi(name); err == nil {
-		if n < 0 {
-			return 0, fmt.Errorf("negative id %d", n)
-		}
-		return n, nil
-	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return 0, fmt.Errorf("lookup %q: %w", name, err)
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Split(line, ":")
-		if len(fields) >= 3 && fields[0] == name {
-			n, err := strconv.Atoi(fields[2])
-			if err != nil {
-				return 0, fmt.Errorf("lookup %q in %s: bad id %q", name, file, fields[2])
-			}
-			return n, nil
-		}
-	}
-	return 0, fmt.Errorf("user or group %q not found in %s", name, file)
 }
 
 // poweroff terminates the VM. QEMU exits when the guest powers down, which

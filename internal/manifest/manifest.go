@@ -17,6 +17,12 @@ const FileName = "build-manifest.json"
 // Version is the manifest schema version.
 const Version = 1
 
+// Port is a single exposed port captured from the image config.
+type Port struct {
+	Number int    `json:"number"`
+	Proto  string `json:"proto"` // tcp or udp
+}
+
 // Manifest describes one built VM image.
 type Manifest struct {
 	Version            int               `json:"version"`
@@ -30,6 +36,13 @@ type Manifest struct {
 	KernelCmdline      string            `json:"kernelCmdline"`
 	OwnershipPreserved bool              `json:"ownershipPreserved"`
 	Warnings           []string          `json:"warnings,omitempty"`
+
+	// Runtime behavior baked into the image:
+	Ports           []Port `json:"ports,omitempty"`
+	NetworkMode     string `json:"networkMode,omitempty"`
+	Hostname        string `json:"hostname,omitempty"`
+	RestartPolicy   string `json:"restartPolicy,omitempty"`
+	BusyboxIncluded bool   `json:"busyboxIncluded"`
 }
 
 // Save writes the manifest into dir.

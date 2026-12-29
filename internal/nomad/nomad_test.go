@@ -3,6 +3,8 @@ package nomad
 import (
 	"strings"
 	"testing"
+
+	"github.com/bkaOG/dockervm/internal/qemu"
 )
 
 func TestJobHCLFirmwareBoot(t *testing.T) {
@@ -27,6 +29,7 @@ func TestJobHCLFirmwareBoot(t *testing.T) {
 		`command = "qemu-system-x86_64"`,
 		`"-drive", "file=${NOMAD_TASK_DIR}/disk.img,format=raw,if=virtio"`,
 		`"-bios", "/usr/share/OVMF/OVMF_CODE.fd"`,
+		`"-netdev", "bridge,id=net0,br=virbr0"`,
 		"cpu    = 200",
 		"memory = 512",
 		"-enable-kvm",
@@ -49,6 +52,8 @@ func TestJobHCLDirectKernelBoot(t *testing.T) {
 		KernelURL:    "https://example.com/vmlinuz",
 		InitramfsURL: "https://example.com/initramfs.img",
 		Cmdline:      "root=PARTUUID=x rw init=/dockervm-init console=ttyS0",
+		CmdlineExtra: []string{"dockervm.net=static", "dockervm.ip=10.0.0.5/24", "dockervm.gw=10.0.0.1"},
+		Net:          qemu.NetSpec{Mode: "bridge", Bridge: "br0"},
 	})
 	if err != nil {
 		t.Fatalf("JobHCL: %v", err)
@@ -58,8 +63,9 @@ func TestJobHCLDirectKernelBoot(t *testing.T) {
 		`source = "https://example.com/initramfs.img"`,
 		`"-kernel", "${NOMAD_TASK_DIR}/vmlinuz"`,
 		`"-initrd", "${NOMAD_TASK_DIR}/initramfs.img"`,
-		`"-append", "root=PARTUUID=x rw init=/dockervm-init console=ttyS0"`,
+		`"-append", "root=PARTUUID=x rw init=/dockervm-init console=ttyS0 dockervm.net=static dockervm.ip=10.0.0.5/24 dockervm.gw=10.0.0.1"`,
 		"format=qcow2",
+		`"-netdev", "bridge,id=net0,br=br0"`,
 	} {
 		if !strings.Contains(hcl, want) {
 			t.Errorf("job HCL missing %q:\n%s", want, hcl)

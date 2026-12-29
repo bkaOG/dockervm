@@ -43,23 +43,60 @@ exact host tooling used at each stage.
 ```sh
 make build   # produces bin/dockervm and bin/dockervm-init
 
-# Build a VM image from a Dockerfile, 2G virtual disk, raw + qcow2 output
+# Build a VM image from a Dockerfile, 2G virtual disk, raw + qcow2 output.
+# The guest gets a LAN IP via DHCP, restarts the app on crash, and includes
+# a busybox shell (requires a static busybox on the build host).
 bin/dockervm build -f Dockerfile -o out/myapp --disk-size 2G --format both
 
-# Or from an existing image
-bin/dockervm build --image nginx:alpine -o out/nginx --disk-size 512M
+# Or from an existing image, with a static IP and a restart cap
+bin/dockervm build --image nginx:alpine -o out/nginx --disk-size 512M \
+  --network static --ip 10.0.0.5/24 --gateway 10.0.0.1 --dns 1.1.1.1 \
+  --restart on-failure --restart-max-retries 10
 
-# Boot it locally on KVM (direct kernel boot; add --firmware for UEFI boot)
-bin/dockervm run out/nginx
+# Boot it locally on KVM, attached to your LAN bridge (real LAN IP).
+# The host needs an existing bridge and qemu-bridge-helper permitted to
+# add tap devices (setuid root, or run as root).
+bin/dockervm run out/nginx --bridge virbr0
 
-# Generate a Nomad job that runs the VM (raw_exec driver + QEMU)
+# Boot into an interactive busybox shell inside the VM instead of the app
+bin/dockervm run out/nginx --shell
+
+# Generate a Nomad job that runs the VM on a client bridge; optionally pin
+# a static IP via kernel cmdline overrides (requires --kernel-url)
 bin/dockervm nomad out/nginx --artifact-url https://example.com/images/nginx/disk.img \
-  --kernel-url https://example.com/images/nginx/vmlinuz > nginx.nomad.hcl
+  --kernel-url https://example.com/images/nginx/vmlinuz \
+  --bridge br0 --vm-ip 10.0.0.5/24 --vm-gateway 10.0.0.1 > nginx.nomad.hcl
 
 # Generate a Proxmox import script (review it, copy the image to the
-# Proxmox host, run it there)
+# Proxmox host, run it there); the VM attaches to vmbr0 and uses DHCP
 bin/dockervm proxmox out/nginx --vmid 100 --storage local-lvm > import-proxmox.sh
 ```
+
+### Guest runtime behavior
+
+- **Networking (LAN bridge only)**: the VM's virtio NIC is attached to a host
+  bridge (`-netdev bridge,br=...`), so the guest is a first-class citizen on
+  the LAN. At boot, `dockervm-init` brings up the NIC and configures it with
+  busybox: DHCP via `udhcpc` (default) or a static address
+  (`--network static --ip ... --gateway ... --dns ...`). Kernel cmdline
+  overrides (`dockervm.net=`, `dockervm.ip=`, `dockervm.gw=`, `dockervm.dns=`,
+  `dockervm.hostname=`) win over the baked-in config, which is how the Nomad
+  generator pins per-deployment IPs. `--network none` disables networking (and
+  makes busybox optional).
+- **Restart on crash**: `dockervm-init` supervises the app. Default policy
+  `on-failure` restarts it with exponential backoff (1s base, doubled, capped
+  at 30s); `always` and `no` are also supported, with an optional
+  `--restart-max-retries` cap. A shutdown signal (SIGTERM/SIGINT) stops the
+  restart loop and powers the VM off. When the workload finally exits, the VM
+  powers off.
+- **busybox shell**: a static busybox is injected at `/bin/busybox` with
+  applet symlinks (`sh`, `ip`, `udhcpc`, `ps`, `vi`, `ping`, ...).
+  `dockervm run --shell` boots into an interactive shell with a controlling
+  TTY instead of starting the app — useful for inspecting the image or
+  debugging boot issues.
+- **Exposed ports**: `EXPOSE` declarations are captured from the image config
+  into the manifest for reference; with bridge networking the app is simply
+  reachable at `<vm-ip>:<port>` — no port publishing needed.
 
 ### How the build works rootlessly
 
@@ -80,6 +117,7 @@ The build host needs (mostly standard virtualization tooling):
 | Go ≥ 1.22 | build `dockervm` and `dockervm-init` |
 | Docker (or podman) | build/pull images, export rootfs |
 | tar + fakeroot | rootfs extraction with ownership preserved (rootless) |
+| busybox-static | guest shell + network configuration inside the VM |
 | util-linux (`sfdisk`) | GPT partitioning of the image file |
 | e2fsprogs (`mkfs.ext4`) | root filesystem, populated without root via `-d` |
 | dosfstools (`mkfs.vfat`) | EFI system partition |
@@ -95,12 +133,14 @@ mounts required** on the build host.
 ## Status
 
 The core pipeline is implemented: `build` (Dockerfile/image → raw/qcow2 VM
-image with configurable disk size), `run` (local QEMU/KVM), `nomad` (job
-generation), and `proxmox` (import script generation), plus the static
-`dockervm-init` PID 1. Everything is covered by unit tests that mock the
-external tool invocations; an end-to-end boot test on a real KVM host is the
-next milestone. See [docs/design.md](docs/design.md) for architecture and
-known limitations.
+image with configurable disk size), `run` (local QEMU/KVM with LAN bridge
+networking and a busybox shell mode), `nomad` (job generation with bridge
+networking and static-IP overrides), and `proxmox` (import script
+generation), plus the static `dockervm-init` PID 1 with guest network
+configuration (DHCP/static) and app restart supervision. Everything is
+covered by unit tests that mock the external tool invocations; an end-to-end
+boot test on a real KVM host is the next milestone. See
+[docs/design.md](docs/design.md) for architecture and known limitations.
 
 ## License
 

@@ -32,9 +32,11 @@ func TestPipeline(t *testing.T) {
 	kernel := filepath.Join(tmp, "vmlinuz-host")
 	systemdBoot := filepath.Join(tmp, "systemd-bootx64.efi")
 	initBin := filepath.Join(tmp, "dockervm-init")
+	busyboxBin := filepath.Join(tmp, "busybox")
 	writeFile(t, kernel, "fake-kernel")
 	writeFile(t, systemdBoot, "fake-boot")
 	writeFile(t, initBin, "fake-init")
+	writeFile(t, busyboxBin, "fake-busybox") // not an ELF: exercises the warning path
 
 	outDir := filepath.Join(tmp, "out")
 
@@ -45,10 +47,11 @@ func TestPipeline(t *testing.T) {
 	var injectedCfgErr error
 	var initMode os.FileMode
 	var initStatErr error
+	var busyboxInjected, shellLink, udhcpcScript bool
 	fake := &runner.Fake{
 		Outputs: map[string][]byte{
 			cmdKey("docker", "image", "inspect", "nginx:alpine"): []byte(`[{}]`),
-			inspectCfgKey: []byte(`{"Entrypoint":["/docker-entrypoint.sh"],"Cmd":["nginx","-g","daemon off;"],"Env":["PATH=/usr/bin"],"WorkingDir":""}`),
+			inspectCfgKey: []byte(`{"Entrypoint":["/docker-entrypoint.sh"],"Cmd":["nginx","-g","daemon off;"],"Env":["PATH=/usr/bin"],"WorkingDir":"","ExposedPorts":{"80/tcp":{},"53/udp":{}}}`),
 		},
 		Hook: func(cmd runner.Command, stdout io.Writer) error {
 			if cmd.Name != "mkfs.ext4" {
@@ -61,6 +64,12 @@ func TestPipeline(t *testing.T) {
 			if initStatErr == nil {
 				initMode = st.Mode().Perm()
 			}
+			_, busyboxErr := os.Stat(filepath.Join(rootfsDir, "bin", "busybox"))
+			busyboxInjected = busyboxErr == nil
+			_, shellErr := os.Lstat(filepath.Join(rootfsDir, "bin", "sh"))
+			shellLink = shellErr == nil
+			_, scriptErr := os.Stat(filepath.Join(rootfsDir, "etc", "udhcpc", "dockervm.script"))
+			udhcpcScript = scriptErr == nil
 			return nil
 		},
 	}
@@ -74,6 +83,7 @@ func TestPipeline(t *testing.T) {
 		KernelPath:      kernel,
 		SystemdBootPath: systemdBoot,
 		InitBinaryPath:  initBin,
+		BusyboxPath:     busyboxBin,
 		Extraction:      ExtractionPlain,
 		R:               fake,
 	})
@@ -106,6 +116,48 @@ func TestPipeline(t *testing.T) {
 	}
 	if m.Files["raw"] != "disk.img" || m.Files["qcow2"] != "disk.qcow2" || m.Files["kernel"] != "vmlinuz" {
 		t.Errorf("Files = %v", m.Files)
+	}
+
+	// --- New runtime behavior fields ---
+	if m.NetworkMode != "dhcp" {
+		t.Errorf("NetworkMode = %q, want dhcp default", m.NetworkMode)
+	}
+	if m.RestartPolicy != "on-failure" {
+		t.Errorf("RestartPolicy = %q, want on-failure default", m.RestartPolicy)
+	}
+	if m.Hostname != "dockervm" {
+		t.Errorf("Hostname = %q, want dockervm default", m.Hostname)
+	}
+	if !m.BusyboxIncluded {
+		t.Errorf("BusyboxIncluded = false, want true")
+	}
+	if len(m.Ports) != 2 || m.Ports[0].Number != 53 || m.Ports[0].Proto != "udp" ||
+		m.Ports[1].Number != 80 || m.Ports[1].Proto != "tcp" {
+		t.Errorf("Ports = %+v, want sorted [53/udp 80/tcp]", m.Ports)
+	}
+	// The fake busybox is not an ELF, so a warning must be recorded.
+	foundBBWarning := false
+	for _, w := range m.Warnings {
+		if strings.Contains(w, "busybox") {
+			foundBBWarning = true
+		}
+	}
+	if !foundBBWarning {
+		t.Errorf("expected a busybox warning in %v", m.Warnings)
+	}
+
+	// --- Injected guest tooling (captured by the hook during mkfs.ext4) ---
+	if !busyboxInjected {
+		t.Errorf("busybox not injected into rootfs")
+	}
+	if !shellLink {
+		t.Errorf("/bin/sh symlink not created")
+	}
+	if !udhcpcScript {
+		t.Errorf("udhcpc script not installed")
+	}
+	if injectedCfg.Network.Mode != "dhcp" || injectedCfg.Restart.Policy != "on-failure" {
+		t.Errorf("injected config network/restart = %+v / %+v", injectedCfg.Network, injectedCfg.Restart)
 	}
 
 	// --- Output files ---
@@ -199,9 +251,11 @@ func TestPipelineFromDockerfile(t *testing.T) {
 	kernel := filepath.Join(tmp, "vmlinuz")
 	systemdBoot := filepath.Join(tmp, "boot.efi")
 	initBin := filepath.Join(tmp, "dockervm-init")
+	busyboxBin := filepath.Join(tmp, "busybox")
 	writeFile(t, kernel, "k")
 	writeFile(t, systemdBoot, "b")
 	writeFile(t, initBin, "i")
+	writeFile(t, busyboxBin, "bb")
 	dockerfile := filepath.Join(tmp, "Dockerfile")
 	writeFile(t, dockerfile, "FROM scratch\n")
 
@@ -220,6 +274,7 @@ func TestPipelineFromDockerfile(t *testing.T) {
 		KernelPath:      kernel,
 		SystemdBootPath: systemdBoot,
 		InitBinaryPath:  initBin,
+		BusyboxPath:     busyboxBin,
 		Extraction:      ExtractionPlain,
 		R:               fake,
 	})
@@ -343,5 +398,83 @@ func TestFindInitBinaryExplicit(t *testing.T) {
 	}
 	if _, err := findInitBinary(filepath.Join(tmp, "missing")); err == nil {
 		t.Error("expected error for missing explicit init binary")
+	}
+}
+
+func TestValidateRuntimeOpts(t *testing.T) {
+	valid := Options{NetworkMode: "dhcp", Restart: "on-failure"}
+	if err := validateRuntimeOpts(valid); err != nil {
+		t.Errorf("valid opts rejected: %v", err)
+	}
+	cases := []Options{
+		{NetworkMode: "bogus", Restart: "no"},
+		{NetworkMode: "static", Restart: "no"}, // missing IP
+		{NetworkMode: "static", StaticIP: "not-an-ip", Restart: "no"},
+		{NetworkMode: "static", StaticIP: "10.0.0.5/24", Gateway: "bad", Restart: "no"},
+		{NetworkMode: "static", StaticIP: "10.0.0.5/24", DNS: []string{"bad"}, Restart: "no"},
+		{NetworkMode: "none", Restart: "bogus"},
+		{NetworkMode: "none", Restart: "no", MaxRetries: -1},
+	}
+	for i, o := range cases {
+		if err := validateRuntimeOpts(o); err == nil {
+			t.Errorf("case %d: expected error for %+v", i, o)
+		}
+	}
+	static := Options{NetworkMode: "static", StaticIP: "10.0.0.5/24", Gateway: "10.0.0.1", DNS: []string{"1.1.1.1"}, Restart: "always", MaxRetries: 3}
+	if err := validateRuntimeOpts(static); err != nil {
+		t.Errorf("valid static opts rejected: %v", err)
+	}
+}
+
+func TestSetDefaults(t *testing.T) {
+	o := Options{}
+	o.setDefaults()
+	if o.NetworkMode != "dhcp" || o.Restart != "on-failure" || o.Hostname != "dockervm" || o.BackoffMs != 1000 {
+		t.Errorf("defaults = %+v", o)
+	}
+}
+
+// TestPipelineNetworkNoneWithoutBusybox verifies that networking can be
+// disabled entirely, in which case busybox is optional.
+func TestPipelineNetworkNoneWithoutBusybox(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "vmlinuz")
+	systemdBoot := filepath.Join(tmp, "boot.efi")
+	initBin := filepath.Join(tmp, "dockervm-init")
+	writeFile(t, kernel, "k")
+	writeFile(t, systemdBoot, "b")
+	writeFile(t, initBin, "i")
+
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img"):                                 []byte(`[{}]`),
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+		},
+	}
+	// No BusyboxPath and no busybox on this host's candidate paths is
+	// environment-dependent, so point --busybox at a missing file: with
+	// network=none the build must still succeed.
+	res, err := Run(context.Background(), Options{
+		Image:           "img",
+		OutputDir:       filepath.Join(tmp, "out"),
+		DiskSize:        128 << 20,
+		ESPSize:         32 << 20,
+		Formats:         []string{"raw"},
+		KernelPath:      kernel,
+		SystemdBootPath: systemdBoot,
+		InitBinaryPath:  initBin,
+		BusyboxPath:     filepath.Join(tmp, "missing-busybox"),
+		NetworkMode:     "none",
+		Extraction:      ExtractionPlain,
+		R:               fake,
+	})
+	if err != nil {
+		t.Fatalf("Run with network=none and no busybox: %v", err)
+	}
+	if res.Manifest.BusyboxIncluded {
+		t.Error("BusyboxIncluded should be false")
+	}
+	if res.Manifest.NetworkMode != "none" {
+		t.Errorf("NetworkMode = %q", res.Manifest.NetworkMode)
 	}
 }

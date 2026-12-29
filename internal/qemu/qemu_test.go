@@ -14,7 +14,7 @@ func TestArgsDirectKernelBoot(t *testing.T) {
 		MemoryMiB:  256,
 		CPUs:       2,
 		KVM:        true,
-		Net:        true,
+		Net:        NetSpec{Mode: "bridge", Bridge: "br0"},
 	}
 	args := strings.Join(s.Args(), " ")
 	for _, want := range []string{
@@ -24,7 +24,7 @@ func TestArgsDirectKernelBoot(t *testing.T) {
 		"-drive file=/out/disk.img,format=raw,if=virtio",
 		"-kernel /out/vmlinuz",
 		"-append root=PARTUUID=x rw init=/dockervm-init",
-		"-netdev user,id=net0 -device virtio-net-pci,netdev=net0",
+		"-netdev bridge,id=net0,br=br0 -device virtio-net-pci,netdev=net0",
 		"-nographic -no-reboot",
 	} {
 		if !strings.Contains(args, want) {
@@ -43,20 +43,30 @@ func TestArgsFirmwareBoot(t *testing.T) {
 		Firmware:   "/usr/share/OVMF/OVMF_CODE.fd",
 		MemoryMiB:  512,
 		CPUs:       1,
+		Net:        NetSpec{Mode: "bridge"},
 	}
 	args := strings.Join(s.Args(), " ")
 	for _, want := range []string{
 		"-drive file=/out/disk.qcow2,format=qcow2,if=virtio",
 		"-bios /usr/share/OVMF/OVMF_CODE.fd",
+		"-netdev bridge,id=net0,br=virbr0", // default bridge name
 	} {
 		if !strings.Contains(args, want) {
 			t.Errorf("args missing %q:\n%s", want, args)
 		}
 	}
-	for _, unwanted := range []string{"-kernel", "-append", "-enable-kvm", "-netdev"} {
+	for _, unwanted := range []string{"-kernel", "-append", "-enable-kvm"} {
 		if strings.Contains(args, unwanted) {
 			t.Errorf("firmware boot args should not contain %q:\n%s", unwanted, args)
 		}
+	}
+}
+
+func TestArgsNetNone(t *testing.T) {
+	s := Spec{DiskImage: "d.img", Kernel: "k", Cmdline: "c", Net: NetSpec{Mode: "none"}}
+	args := strings.Join(s.Args(), " ")
+	if strings.Contains(args, "-netdev") || strings.Contains(args, "virtio-net") {
+		t.Errorf("net=none must not attach a NIC:\n%s", args)
 	}
 }
 
@@ -68,6 +78,10 @@ func TestArgsDefaults(t *testing.T) {
 	}
 	if !strings.Contains(args, "format=raw") {
 		t.Errorf("default format not applied:\n%s", args)
+	}
+	// Empty net mode defaults to bridge with the default bridge name.
+	if !strings.Contains(args, "-netdev bridge,id=net0,br=virbr0") {
+		t.Errorf("default bridge networking not applied:\n%s", args)
 	}
 	if s.BinaryName() != "qemu-system-x86_64" {
 		t.Errorf("BinaryName = %q", s.BinaryName())

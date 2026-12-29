@@ -71,15 +71,29 @@ Windows images, daemonless image builds (skopeo/umoci support is a possible late
    ```
 
 3. `dockervm-init` (static Go binary, PID 1 inside the VM):
-   - mounts `/proc`, `/sys`, `/dev` (devtmpfs),
-   - reads `/dockervm/config.json` (entrypoint, cmd, env, workdir, user — captured from
-     the Docker image config at build time),
+   - mounts `/proc`, `/sys`, `/dev` (devtmpfs), `/tmp`, `/run`,
+   - sets the hostname and a minimal `/etc/hosts`,
+   - configures the guest NIC with the injected busybox: loopback up, first
+     non-lo interface up, then DHCP (`udhcpc` in the background, lease applied
+     by `/etc/udhcpc/dockervm.script`) or a static address/gateway/DNS,
+   - reads `/dockervm/config.json` (entrypoint, cmd, env, workdir, user,
+     network, restart policy — captured from the Docker image config and
+     build flags at build time),
    - starts the workload as a child process, forwards signals, reaps zombies
-     (tini-style), and powers the VM off when the workload exits.
+     (tini-style), and restarts it according to the restart policy
+     (`always` / `on-failure` / `no`, exponential backoff capped at 30s,
+     optional retry cap). A shutdown signal stops the restart loop.
+   - powers the VM off when the workload exits for good.
 
-   Kernel requirement: `virtio_pci`, `virtio_blk` (or the storage driver of the target)
-   and `ext4` **built into the kernel**, or an initramfs providing them
-   (`--initramfs` flag; systemd-boot passes it as `initrd`).
+   Kernel cmdline overrides (`dockervm.net=`, `dockervm.ip=`, `dockervm.gw=`,
+   `dockervm.dns=`, `dockervm.hostname=`, `dockervm.shell=1`) take precedence
+   over the baked-in config. `dockervm.shell=1` starts an interactive busybox
+   shell with a controlling TTY instead of the workload.
+
+   Kernel requirement: `virtio_pci`, `virtio_blk` (or the storage driver of
+   the target), `virtio_net`, and `ext4` **built into the kernel**, or an
+   initramfs providing them (`--initramfs` flag; systemd-boot passes it as
+   `initrd`).
 
    Direct kernel boot (QEMU `-kernel/-initrd/-append`, no OVMF needed) is supported by
    `dockervm run` for fast local iteration and by Nomad job generation.
@@ -103,16 +117,23 @@ Every mutation happens on a regular file:
 
 `dockervm run out/` builds a `qemu-system-x86_64` invocation:
 `-machine q35,accel=kvm -cpu host -m <mem> -smp <n> -drive file=disk.img,format=raw,if=virtio
--netdev user,id=n0 -device virtio-net-pci,netdev=n0 -nographic`, booting either via OVMF
-(`--firmware`) or direct kernel boot (default, fastest).
+-netdev bridge,id=net0,br=<bridge> -device virtio-net-pci,netdev=net0 -nographic`,
+booting either via OVMF (`--firmware`) or direct kernel boot (default, fastest).
+Networking is **LAN bridge only**: the VM is attached to a host bridge via
+qemu-bridge-helper and gets a real LAN IP (guest DHCP or static). The host
+needs an existing bridge and permission for qemu-bridge-helper to create tap
+devices. `--net none` disables networking; `--shell` boots into a busybox
+shell.
 
 ### Nomad
 
 `dockervm nomad` generates a job using the built-in `raw_exec` driver (no plugin
 required; needs `driver.raw_exec.enabled = true` on clients) that downloads the image
 via an `artifact` stanza and execs QEMU with the same argument construction as
-`dockervm run`. A community `qemu` task driver can be targeted instead — the generator
-keeps the QEMU argv in one place so both are easy to emit.
+`dockervm run`, including bridge networking. Static per-deployment IPs are
+injected as kernel cmdline overrides (`--vm-ip/--vm-gateway/--vm-dns`, requires
+`--kernel-url` for direct kernel boot); otherwise the guest uses DHCP. Service
+discovery uses the VM's LAN IP directly.
 
 ### Proxmox VE
 
@@ -120,6 +141,8 @@ keeps the QEMU argv in one place so both are easy to emit.
 `qm create` (q35, OVMF, virtio-scsi-single, serial console) → `qm importdisk` with the
 qcow2/raw image → attach as scsi0 → add efidisk → `qm start`. Because the kernel cmdline
 uses `root=PARTUUID`, the disk controller choice on Proxmox does not affect booting.
+The VM attaches to a bridge (`--bridge`, default `vmbr0`) and configures its LAN IP
+inside the guest via DHCP or the static address baked into the image.
 
 ## Repository layout
 
@@ -128,6 +151,7 @@ cmd/dockervm/        CLI: build, run, nomad, proxmox
 cmd/dockervm-init/   static PID-1 init injected into the VM
 internal/
   build/             end-to-end pipeline orchestration
+  busybox/           static busybox detection + injection (shell, udhcpc script)
   size/              human-readable size parsing (512M, 2G, ...)
   disk/              partition layout math + image construction (sfdisk/mkfs/mtools)
   runner/            external command execution (real + recording mock for tests)

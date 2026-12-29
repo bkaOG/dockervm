@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bkaOG/dockervm/internal/runner"
@@ -17,11 +19,45 @@ import (
 // ImageConfig mirrors the subset of `docker image inspect` .Config that
 // dockervm needs.
 type ImageConfig struct {
-	Entrypoint []string `json:"Entrypoint"`
-	Cmd        []string `json:"Cmd"`
-	Env        []string `json:"Env"`
-	WorkingDir string   `json:"WorkingDir"`
-	User       string   `json:"User"`
+	Entrypoint   []string            `json:"Entrypoint"`
+	Cmd          []string            `json:"Cmd"`
+	Env          []string            `json:"Env"`
+	WorkingDir   string              `json:"WorkingDir"`
+	User         string              `json:"User"`
+	ExposedPorts map[string]struct{} `json:"ExposedPorts"`
+}
+
+// Port captures one exposed port with its protocol.
+type Port struct {
+	Number int
+	Proto  string
+}
+
+// Ports converts the image's ExposedPorts map ("80/tcp") into a sorted list
+// of ports.
+func (c *ImageConfig) Ports() []Port {
+	var ports []Port
+	for spec := range c.ExposedPorts {
+		number, proto, ok := strings.Cut(spec, "/")
+		if !ok {
+			number, proto = spec, "tcp"
+		}
+		n, err := strconv.Atoi(number)
+		if err != nil || n <= 0 || n > 65535 {
+			continue
+		}
+		if proto != "tcp" && proto != "udp" {
+			proto = "tcp"
+		}
+		ports = append(ports, Port{Number: n, Proto: proto})
+	}
+	sort.Slice(ports, func(i, j int) bool {
+		if ports[i].Number != ports[j].Number {
+			return ports[i].Number < ports[j].Number
+		}
+		return ports[i].Proto < ports[j].Proto
+	})
+	return ports
 }
 
 // Client talks to the docker CLI.

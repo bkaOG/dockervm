@@ -8,6 +8,15 @@ import (
 	"strings"
 )
 
+// NetSpec describes the VM's network attachment.
+type NetSpec struct {
+	// Mode is "bridge" (default: tap attached to a LAN bridge via
+	// qemu-bridge-helper; the guest gets a real LAN IP via DHCP or a static
+	// address) or "none".
+	Mode   string
+	Bridge string // bridge name for mode "bridge"; default "virbr0"
+}
+
 // Spec describes one QEMU invocation.
 type Spec struct {
 	Binary     string // defaults to qemu-system-x86_64
@@ -23,7 +32,7 @@ type Spec struct {
 	MemoryMiB int
 	CPUs      int
 	KVM       bool
-	Net       bool
+	Net       NetSpec
 	ExtraArgs []string
 }
 
@@ -72,12 +81,21 @@ func (s Spec) Args() []string {
 		args = append(args, "-append", s.Cmdline)
 	}
 
-	if s.Net {
-		args = append(args, "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0")
+	if s.Net.Mode != "none" {
+		args = append(args, "-netdev", s.netdevArgs(), "-device", "virtio-net-pci,netdev=net0")
 	}
 	args = append(args, "-nographic", "-no-reboot")
 	args = append(args, s.ExtraArgs...)
 	return args
+}
+
+// netdevArgs renders the -netdev argument value for the configured mode.
+func (s Spec) netdevArgs() string {
+	br := s.Net.Bridge
+	if br == "" {
+		br = "virbr0"
+	}
+	return "bridge,id=net0,br=" + br
 }
 
 // CommandLine renders the full command including the binary name, for logs

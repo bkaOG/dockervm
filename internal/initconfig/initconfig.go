@@ -18,13 +18,38 @@ const ConfigPath = Dir + "/config.json"
 // InitPath is the absolute path of the injected init binary inside the VM.
 const InitPath = "/dockervm-init"
 
-// Config mirrors the relevant parts of a Docker image config.
+// Config mirrors the relevant parts of a Docker image config plus the
+// dockervm runtime behavior (networking, restart policy).
 type Config struct {
 	Entrypoint []string `json:"entrypoint,omitempty"`
 	Cmd        []string `json:"cmd,omitempty"`
 	Env        []string `json:"env,omitempty"`
 	WorkingDir string   `json:"workingDir,omitempty"`
 	User       string   `json:"user,omitempty"`
+
+	Hostname string        `json:"hostname,omitempty"`
+	Network  NetworkConfig `json:"network,omitempty"`
+	Restart  RestartPolicy `json:"restart,omitempty"`
+}
+
+// NetworkConfig describes how dockervm-init configures the guest NIC.
+type NetworkConfig struct {
+	// Mode is "dhcp", "static", or "none".
+	Mode    string   `json:"mode,omitempty"`
+	Address string   `json:"address,omitempty"` // CIDR, static mode, e.g. 10.0.0.5/24
+	Gateway string   `json:"gateway,omitempty"`
+	DNS     []string `json:"dns,omitempty"`
+}
+
+// RestartPolicy controls whether dockervm-init restarts the workload.
+type RestartPolicy struct {
+	// Policy is "always", "on-failure", or "no".
+	Policy string `json:"policy,omitempty"`
+	// MaxRetries caps the number of restarts; 0 means unlimited.
+	MaxRetries int `json:"maxRetries,omitempty"`
+	// BackoffMs is the base delay between restarts; the delay doubles each
+	// attempt and is capped at 30s.
+	BackoffMs int64 `json:"backoffMs,omitempty"`
 }
 
 // Argv returns the full command line: entrypoint followed by cmd.

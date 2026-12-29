@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bkaOG/dockervm/internal/boot"
 	"github.com/bkaOG/dockervm/internal/build"
@@ -118,6 +119,15 @@ func cmdBuild(args []string) int {
 	initBinary := fs.String("init-binary", "", "dockervm-init binary path (default: next to this executable or PATH)")
 	extraCmdline := fs.String("cmdline", "", "extra kernel command line parameters (space separated)")
 	extraction := fs.String("extraction", "auto", "rootfs extraction mode: auto, root, fakeroot, plain")
+	network := fs.String("network", "dhcp", "guest network mode: dhcp (LAN IP via DHCP), static, or none")
+	staticIP := fs.String("ip", "", "static guest IP in CIDR form, e.g. 10.0.0.5/24 (with --network static)")
+	gateway := fs.String("gateway", "", "static guest default gateway")
+	dns := fs.String("dns", "", "static guest DNS servers, comma separated")
+	hostname := fs.String("hostname", "dockervm", "guest hostname")
+	restart := fs.String("restart", "on-failure", "workload restart policy: always, on-failure, or no")
+	maxRetries := fs.Int("restart-max-retries", 0, "maximum restart attempts; 0 = unlimited")
+	backoff := fs.Duration("restart-backoff", time.Second, "base delay between restarts (doubles each attempt, capped at 30s)")
+	busyboxPath := fs.String("busybox", "", "static busybox binary to inject (default: autodetect); provides the guest shell and network tooling")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: dockervm build (-f Dockerfile | --image REF) -o DIR [flags]\n\n")
 		fs.PrintDefaults()
@@ -169,6 +179,15 @@ func cmdBuild(args []string) int {
 		SystemdBootPath: *systemdBoot,
 		InitBinaryPath:  *initBinary,
 		ExtraCmdline:    strings.Fields(*extraCmdline),
+		NetworkMode:     *network,
+		StaticIP:        *staticIP,
+		Gateway:         *gateway,
+		DNS:             splitNonEmpty(*dns),
+		Hostname:        *hostname,
+		Restart:         *restart,
+		MaxRetries:      *maxRetries,
+		BackoffMs:       backoff.Milliseconds(),
+		BusyboxPath:     *busyboxPath,
 		Extraction:      build.ExtractionMode(*extraction),
 		Stdout:          os.Stdout,
 	})
@@ -208,10 +227,12 @@ func cmdRun(args []string) int {
 	cpus := fs.Int("cpus", 1, "number of vCPUs")
 	firmware := fs.String("firmware", "", "OVMF firmware path; empty = direct kernel boot (fastest)")
 	kvm := fs.Bool("kvm", true, "use KVM acceleration")
-	net := fs.Bool("net", true, "attach user-mode networking (virtio-net)")
+	net := fs.String("net", "bridge", "network mode: bridge (real LAN IP via the host bridge) or none")
+	bridge := fs.String("bridge", "virbr0", "host bridge for --net bridge (requires qemu-bridge-helper permissions)")
+	shell := fs.Bool("shell", false, "boot into an interactive busybox shell instead of the app (direct kernel boot only)")
 	extra := fs.String("extra-args", "", "extra qemu arguments (space separated)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: dockervm run DIR [flags]\n\n")
+		fmt.Fprintf(os.Stderr, "Usage: dockervm run DIR [flags]\n\nBridge networking attaches the VM to the host LAN; the guest configures its IP via DHCP (or the static address baked into the image). The host needs an existing bridge and qemu-bridge-helper permitted to add tap devices (e.g. setuid root, or run dockervm as root).\n\n")
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
@@ -239,16 +260,25 @@ func cmdRun(args []string) int {
 		}
 	}
 
+	if *net != "bridge" && *net != "none" {
+		fmt.Fprintf(os.Stderr, "run: invalid --net %q (want bridge or none)\n", *net)
+		return 2
+	}
+
 	qs := qemu.Spec{
 		DiskImage:  diskPath,
 		DiskFormat: diskFormat,
 		MemoryMiB:  *memory,
 		CPUs:       *cpus,
 		KVM:        useKVM,
-		Net:        *net,
+		Net:        qemu.NetSpec{Mode: *net, Bridge: *bridge},
 		ExtraArgs:  strings.Fields(*extra),
 	}
 	if *firmware != "" {
+		if *shell {
+			fmt.Fprintln(os.Stderr, "run: --shell requires direct kernel boot; cannot be combined with --firmware")
+			return 2
+		}
 		fw, err := boot.FindOVMF(*firmware)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -263,6 +293,13 @@ func cmdRun(args []string) int {
 		}
 		qs.Kernel = kernel
 		qs.Cmdline = m.KernelCmdline
+		if *shell {
+			if !m.BusyboxIncluded {
+				fmt.Fprintln(os.Stderr, "run: image was built without busybox; rebuild with busybox available to use --shell")
+				return 1
+			}
+			qs.Cmdline += " dockervm.shell=1"
+		}
 		if initrd := filepath.Join(dir, "initramfs.img"); fileExists(initrd) {
 			qs.Initramfs = initrd
 		}
@@ -295,6 +332,11 @@ func cmdNomad(args []string) int {
 	kernelURL := fs.String("kernel-url", "", "URL of the kernel artifact; set for direct kernel boot instead of OVMF")
 	initramfsURL := fs.String("initramfs-url", "", "URL of the initramfs artifact (with --kernel-url)")
 	firmware := fs.String("firmware", "/usr/share/OVMF/OVMF_CODE.fd", "OVMF path on the Nomad client (when not using --kernel-url)")
+	net := fs.String("net", "bridge", "network mode: bridge (real LAN IP on the client network) or none")
+	bridge := fs.String("bridge", "virbr0", "client bridge for --net bridge")
+	vmIP := fs.String("vm-ip", "", "static guest IP (CIDR) injected via kernel cmdline; requires --kernel-url")
+	vmGW := fs.String("vm-gateway", "", "static guest gateway (with --vm-ip)")
+	vmDNS := fs.String("vm-dns", "", "static guest DNS servers, comma separated (with --vm-ip)")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: dockervm nomad DIR --artifact-url URL [flags]\n\nPrints a Nomad job (raw_exec + QEMU) to stdout.\n\n")
 		fs.PrintDefaults()
@@ -329,6 +371,25 @@ func cmdNomad(args []string) int {
 		jobName = "dockervm-" + sanitizeName(m.SourceImage)
 	}
 
+	if *net != "bridge" && *net != "none" {
+		fmt.Fprintf(os.Stderr, "nomad: invalid --net %q (want bridge or none)\n", *net)
+		return 2
+	}
+	var cmdlineExtra []string
+	if *vmIP != "" {
+		if *kernelURL == "" {
+			fmt.Fprintln(os.Stderr, "nomad: --vm-ip requires --kernel-url (direct kernel boot); for UEFI boot, rebuild the image with --network static --ip ...")
+			return 2
+		}
+		cmdlineExtra = append(cmdlineExtra, "dockervm.net=static", "dockervm.ip="+*vmIP)
+		if *vmGW != "" {
+			cmdlineExtra = append(cmdlineExtra, "dockervm.gw="+*vmGW)
+		}
+		if *vmDNS != "" {
+			cmdlineExtra = append(cmdlineExtra, "dockervm.dns="+*vmDNS)
+		}
+	}
+
 	hcl, err := nomad.JobHCL(nomad.Spec{
 		JobName:      jobName,
 		Datacenters:  strings.Split(*datacenters, ","),
@@ -338,7 +399,9 @@ func cmdNomad(args []string) int {
 		KernelURL:    *kernelURL,
 		InitramfsURL: *initramfsURL,
 		Cmdline:      m.KernelCmdline,
+		CmdlineExtra: cmdlineExtra,
 		Firmware:     *firmware,
+		Net:          qemu.NetSpec{Mode: *net, Bridge: *bridge},
 		MemoryMiB:    *memory,
 		CPUs:         *cpus,
 		KVM:          *kvm,
@@ -416,6 +479,17 @@ func cmdProxmox(args []string) int {
 func fileExists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && st.Mode().IsRegular()
+}
+
+// splitNonEmpty splits a comma-separated flag value, dropping empty entries.
+func splitNonEmpty(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 // sanitizeName converts an image reference into a job/VM-name-safe string.
