@@ -38,11 +38,16 @@ type Manifest struct {
 	Warnings           []string          `json:"warnings,omitempty"`
 
 	// Runtime behavior baked into the image:
-	Ports           []Port `json:"ports,omitempty"`
-	NetworkMode     string `json:"networkMode,omitempty"`
-	Hostname        string `json:"hostname,omitempty"`
-	RestartPolicy   string `json:"restartPolicy,omitempty"`
-	BusyboxIncluded bool   `json:"busyboxIncluded"`
+	Ports            []Port `json:"ports,omitempty"`
+	NetworkMode      string `json:"networkMode,omitempty"`
+	Hostname         string `json:"hostname,omitempty"`
+	RestartPolicy    string `json:"restartPolicy,omitempty"`
+	BusyboxIncluded  bool   `json:"busyboxIncluded"`
+	SSHEnabled       bool   `json:"sshEnabled"`
+	SSHPort          int    `json:"sshPort,omitempty"`
+	SSHPasswordAuth  bool   `json:"sshPasswordAuth"`
+	SSHServerVersion string `json:"sshServerVersion,omitempty"`
+	RootPasswordSet  bool   `json:"rootPasswordSet"`
 }
 
 // Save writes the manifest into dir.

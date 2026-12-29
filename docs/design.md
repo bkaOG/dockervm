@@ -151,8 +151,6 @@ inside the guest via DHCP or the static address baked into the image.
 
 ## SSH access: OpenSSH with post-quantum key exchange
 
-*(Implementation in progress — see README Status.)*
-
 The guest SSH server is **OpenSSH ≥ 10.0**, not dropbear. Dropbear has no
 post-quantum algorithm support at all; OpenSSH 10.0 added the hybrid key
 exchange `mlkem768x25519-sha256` (ML-KEM-768 per NIST FIPS 203 combined with

@@ -10,7 +10,9 @@ import (
 
 	"github.com/bkaOG/dockervm/internal/initconfig"
 	"github.com/bkaOG/dockervm/internal/manifest"
+	"github.com/bkaOG/dockervm/internal/rootpw"
 	"github.com/bkaOG/dockervm/internal/runner"
+	"github.com/bkaOG/dockervm/internal/ssh"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -431,6 +433,161 @@ func TestSetDefaults(t *testing.T) {
 	o.setDefaults()
 	if o.NetworkMode != "dhcp" || o.Restart != "on-failure" || o.Hostname != "dockervm" || o.BackoffMs != 1000 {
 		t.Errorf("defaults = %+v", o)
+	}
+	if o.SSHPort != 22 {
+		t.Errorf("SSHPort = %d, want 22", o.SSHPort)
+	}
+}
+
+// TestPipelineSSH runs the full pipeline with SSH (OpenSSH + PQ KEX) and a
+// root password enabled, verifying injection via the mkfs.ext4 hook.
+func TestPipelineSSH(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "vmlinuz")
+	systemdBoot := filepath.Join(tmp, "boot.efi")
+	initBin := filepath.Join(tmp, "dockervm-init")
+	busyboxBin := filepath.Join(tmp, "busybox")
+	sshd := filepath.Join(tmp, "sshd")
+	sshdSession := filepath.Join(tmp, "sshd-session")
+	sshKeygen := filepath.Join(tmp, "ssh-keygen")
+	libcrypto := filepath.Join(tmp, "libcrypto.so.3")
+	for _, p := range []string{kernel, systemdBoot, initBin, busyboxBin, sshd, sshdSession, sshKeygen, libcrypto} {
+		writeFile(t, p, "fake-"+filepath.Base(p))
+	}
+
+	lddOut := "linux-vdso.so.1 (0x00007ffd)\n\tlibcrypto.so.3 => " + libcrypto + " (0x00007f)\n"
+	const sshPubKey = "ssh-ed25519 AAAATEST user@host"
+	const pwHash = "$6$rounds=5000$salt$Xh37pQ9mZr"
+
+	var cfgContent, shadowContent, passwdContent, authorizedKeys string
+	var sshdInjected, libInjected, sessionInjected bool
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img"):                                 []byte(`[{}]`),
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+			ssh.VersionCommand(sshd).String():                                           []byte("OpenSSH_10.0p2 Debian-1\n"),
+			ssh.LDDCommand(sshd).String():                                               []byte(lddOut),
+			ssh.LDDCommand(sshdSession).String():                                        []byte("not a dynamic executable\n"),
+			rootpw.HashCommand("openssl").String():                                      []byte(pwHash + "\n"),
+		},
+		Hook: func(cmd runner.Command, stdout io.Writer) error {
+			switch cmd.Name {
+			case sshKeygen:
+				for i, a := range cmd.Args {
+					if a == "-f" && i+1 < len(cmd.Args) {
+						if err := os.MkdirAll(filepath.Dir(cmd.Args[i+1]), 0o755); err != nil {
+							return err
+						}
+						return os.WriteFile(cmd.Args[i+1], []byte("KEY"), 0o600)
+					}
+				}
+			case "mkfs.ext4":
+				rootfsDir := cmd.Args[indexOfArg(cmd.Args, "-d")+1]
+				read := func(p string) string {
+					data, _ := os.ReadFile(filepath.Join(rootfsDir, p))
+					return string(data)
+				}
+				cfgContent = read("etc/ssh/sshd_config")
+				shadowContent = read("etc/shadow")
+				passwdContent = read("etc/passwd")
+				authorizedKeys = read("root/.ssh/authorized_keys")
+				_, err1 := os.Stat(filepath.Join(rootfsDir, "usr/sbin/sshd"))
+				sshdInjected = err1 == nil
+				_, err2 := os.Stat(filepath.Join(rootfsDir, strings.TrimPrefix(libcrypto, "/")))
+				libInjected = err2 == nil
+				_, err3 := os.Stat(filepath.Join(rootfsDir, strings.TrimPrefix(sshdSession, "/")))
+				sessionInjected = err3 == nil
+			}
+			return nil
+		},
+	}
+
+	res, err := Run(context.Background(), Options{
+		Image:             "img",
+		OutputDir:         filepath.Join(tmp, "out"),
+		DiskSize:          128 << 20,
+		ESPSize:           32 << 20,
+		Formats:           []string{"raw"},
+		KernelPath:        kernel,
+		SystemdBootPath:   systemdBoot,
+		InitBinaryPath:    initBin,
+		BusyboxPath:       busyboxBin,
+		SSH:               true,
+		SSHPasswordAuth:   true,
+		SSHAuthorizedKeys: []string{sshPubKey},
+		SSHDPath:          sshd,
+		SSHDSessionPath:   sshdSession,
+		SSHKeygenPath:     sshKeygen,
+		RootPassword:      "secret",
+		OpenSSLPath:       "openssl",
+		Extraction:        ExtractionPlain,
+		R:                 fake,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	m := res.Manifest
+	if !m.SSHEnabled || m.SSHServerVersion != "10.0" || !m.SSHPasswordAuth || !m.RootPasswordSet || m.SSHPort != 22 {
+		t.Errorf("manifest SSH fields = enabled:%v version:%q pwAuth:%v pwSet:%v port:%d",
+			m.SSHEnabled, m.SSHServerVersion, m.SSHPasswordAuth, m.RootPasswordSet, m.SSHPort)
+	}
+	if !sshdInjected || !libInjected || !sessionInjected {
+		t.Errorf("injection: sshd=%v lib=%v session=%v", sshdInjected, libInjected, sessionInjected)
+	}
+	if !strings.Contains(cfgContent, "mlkem768x25519-sha256") {
+		t.Errorf("sshd_config missing PQ KEX:\n%s", cfgContent)
+	}
+	if !strings.Contains(cfgContent, "PermitRootLogin yes") || !strings.Contains(cfgContent, "PasswordAuthentication yes") {
+		t.Errorf("sshd_config missing password-auth settings:\n%s", cfgContent)
+	}
+	if !strings.Contains(shadowContent, "root:"+pwHash+":") {
+		t.Errorf("shadow missing root hash:\n%s", shadowContent)
+	}
+	if strings.Contains(shadowContent, "secret") {
+		t.Errorf("plaintext password leaked into shadow")
+	}
+	if !strings.Contains(passwdContent, "sshd:x:110:65534") {
+		t.Errorf("passwd missing sshd user:\n%s", passwdContent)
+	}
+	if authorizedKeys != sshPubKey+"\n" {
+		t.Errorf("authorized_keys = %q", authorizedKeys)
+	}
+}
+
+// TestPipelineSSHTooOld verifies that OpenSSH < 10.0 is rejected because it
+// lacks post-quantum key exchange.
+func TestPipelineSSHTooOld(t *testing.T) {
+	tmp := t.TempDir()
+	sshd := filepath.Join(tmp, "sshd")
+	initBin := filepath.Join(tmp, "dockervm-init")
+	writeFile(t, sshd, "fake-sshd")
+	writeFile(t, initBin, "fake-init")
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img"):                                 []byte(`[{}]`),
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+			ssh.VersionCommand(sshd).String():                                           []byte("OpenSSH_9.6p1\n"),
+		},
+	}
+	_, err := Run(context.Background(), Options{
+		Image:           "img",
+		OutputDir:       filepath.Join(tmp, "out"),
+		DiskSize:        128 << 20,
+		ESPSize:         32 << 20,
+		Formats:         []string{"raw"},
+		KernelPath:      filepath.Join(tmp, "vmlinuz"),
+		SystemdBootPath: filepath.Join(tmp, "boot.efi"),
+		InitBinaryPath:  initBin,
+		BusyboxPath:     filepath.Join(tmp, "busybox"),
+		SSH:             true,
+		SSHDPath:        sshd,
+		NetworkMode:     "none",
+		Extraction:      ExtractionPlain,
+		R:               fake,
+	})
+	if err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Errorf("expected too-old OpenSSH error, got %v", err)
 	}
 }
 

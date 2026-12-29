@@ -51,6 +51,17 @@ func mountAll() {
 			logf("mount %s on %s failed: %v", m.fstype, m.target, err)
 		}
 	}
+	// devpts is needed for interactive SSH sessions (sshd allocates ptys).
+	if err := os.MkdirAll("/dev/pts", 0o755); err == nil {
+		if err := syscall.Mount("devpts", "/dev/pts", "devpts", 0, "mode=0620,ptmxmode=0666"); err != nil && err != syscall.EBUSY {
+			logf("mount devpts failed: %v", err)
+		}
+	}
+	if _, err := os.Lstat("/dev/ptmx"); os.IsNotExist(err) {
+		if err := os.Symlink("/dev/pts/ptmx", "/dev/ptmx"); err != nil {
+			logf("create /dev/ptmx symlink failed: %v", err)
+		}
+	}
 }
 
 func main() {
@@ -75,6 +86,11 @@ func main() {
 	ensureHosts(cfg.Hostname)
 	if err := configureNetwork(cfg, overrides); err != nil {
 		logf("network configuration failed: %v", err)
+	}
+
+	var sshdSvc *bgService
+	if cfg.SSH.Enabled {
+		sshdSvc = startSSHD(cfg.SSH)
 	}
 
 	if overrides["dockervm.shell"] == "1" {
@@ -103,7 +119,7 @@ func main() {
 	}
 
 	for attempt := 1; ; attempt++ {
-		code := runChild(argv, env, cfg.WorkingDir, cred)
+		code := runChild(argv, env, cfg.WorkingDir, cred, sshdSvc)
 		if stopping.Load() {
 			logf("shutdown requested; not restarting")
 			poweroff(code)
@@ -118,9 +134,10 @@ func main() {
 }
 
 // runChild starts the workload, forwards signals to its process group,
-// reaps all children (including orphaned grandchildren and the background
-// udhcpc), and returns the workload's exit code.
-func runChild(argv []string, env []string, dir string, cred *syscall.Credential) int {
+// reaps all children (including orphaned grandchildren and background
+// services), supervises the optional background service, and returns the
+// workload's exit code.
+func runChild(argv []string, env []string, dir string, cred *syscall.Credential, svc *bgService) int {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	if dir != "" {
@@ -187,6 +204,18 @@ func runChild(argv []string, env []string, dir string, cred *syscall.Credential)
 			code := exitCodeOf(ws)
 			logf("workload exited (code %d)", code)
 			return code
+		}
+		if svc != nil && svc.cmd != nil && pid == svc.cmd.Process.Pid {
+			logf("%s exited unexpectedly", svc.name)
+			if !stopping.Load() {
+				if c, err := svc.start(); err != nil {
+					logf("%s restart failed: %v", svc.name, err)
+				} else {
+					svc.cmd = c
+					logf("%s restarted (pid %d)", svc.name, c.Process.Pid)
+				}
+			}
+			continue
 		}
 		// Any other pid is a background child (e.g. udhcpc) or an orphaned
 		// grandchild being reaped; keep waiting.

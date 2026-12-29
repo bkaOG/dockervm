@@ -98,7 +98,7 @@ bin/dockervm proxmox out/nginx --vmid 100 --storage local-lvm > import-proxmox.s
   into the manifest for reference; with bridge networking the app is simply
   reachable at `<vm-ip>:<port>` — no port publishing needed.
 
-### SSH access (design; implementation in progress)
+### SSH access
 
 `--ssh` injects an **OpenSSH ≥ 10.0** server with **post-quantum hybrid key
 exchange** (`mlkem768x25519-sha256`, ML-KEM-768 + X25519) preferred in the
@@ -165,14 +165,10 @@ image with configurable disk size), `run` (local QEMU/KVM with LAN bridge
 networking and a busybox shell mode), `nomad` (job generation with bridge
 networking and static-IP overrides), and `proxmox` (import script
 generation), plus the static `dockervm-init` PID 1 with guest network
-configuration (DHCP/static) and app restart supervision. Everything is
-covered by unit tests that mock the external tool invocations; an end-to-end
-boot test on a real KVM host is the next milestone.
-
-**In progress (uncommitted)**: SSH access — OpenSSH ≥ 10.0 with
-post-quantum key exchange, root password, and authorized keys. The design is
-documented above and in [docs/design.md](docs/design.md); the implementation
-is mid-refactor and not yet building. See
+configuration (DHCP/static), app restart supervision, and an OpenSSH server
+with post-quantum key exchange (`--ssh`), root password, and authorized keys.
+Everything is covered by unit tests that mock the external tool invocations;
+an end-to-end boot test on a real KVM host is the next milestone. See
 [docs/design.md](docs/design.md) for architecture and known limitations.
 
 ## License

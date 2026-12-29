@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -141,5 +142,47 @@ func writeTestFile(t *testing.T, path string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStringListFlag(t *testing.T) {
+	var f stringListFlag
+	if err := f.Set("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Set("b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f) != 2 || f[0] != "a" || f[1] != "b" {
+		t.Errorf("flag = %v", f)
+	}
+	if f.String() != "a,b" {
+		t.Errorf("String() = %q", f.String())
+	}
+}
+
+func TestResolveKeys(t *testing.T) {
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "keys.txt")
+	if err := os.WriteFile(keyFile, []byte("ssh-ed25519 AAAA key1\n\n  \nssh-rsa BBBB key2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	keys, err := resolveKeys([]string{"ssh-ed25519 CCCC inline", "@" + keyFile, "  "})
+	if err != nil {
+		t.Fatalf("resolveKeys: %v", err)
+	}
+	want := []string{"ssh-ed25519 CCCC inline", "ssh-ed25519 AAAA key1", "ssh-rsa BBBB key2"}
+	if !reflect.DeepEqual(keys, want) {
+		t.Errorf("keys = %v, want %v", keys, want)
+	}
+
+	if _, err := resolveKeys([]string{"@" + filepath.Join(dir, "missing")}); err == nil {
+		t.Error("expected error for missing key file")
+	}
+
+	keys, err = resolveKeys(nil)
+	if err != nil || len(keys) != 0 {
+		t.Errorf("empty input = %v, %v", keys, err)
 	}
 }

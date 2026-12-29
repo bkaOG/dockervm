@@ -50,6 +50,9 @@ func applyOverrides(cfg *initconfig.Config, ov map[string]string) {
 	if v, ok := ov["dockervm.hostname"]; ok && v != "" {
 		cfg.Hostname = v
 	}
+	if v, ok := ov["dockervm.ssh"]; ok {
+		cfg.SSH.Enabled = v == "1" || v == "true"
+	}
 }
 
 // setHostname sets the guest hostname (best effort).

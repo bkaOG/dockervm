@@ -18,8 +18,10 @@ import (
 	"github.com/bkaOG/dockervm/internal/docker"
 	"github.com/bkaOG/dockervm/internal/initconfig"
 	"github.com/bkaOG/dockervm/internal/manifest"
+	"github.com/bkaOG/dockervm/internal/rootpw"
 	"github.com/bkaOG/dockervm/internal/runner"
 	"github.com/bkaOG/dockervm/internal/size"
+	"github.com/bkaOG/dockervm/internal/ssh"
 )
 
 // ExtractionMode controls how the exported rootfs tar is unpacked.
@@ -67,6 +69,18 @@ type Options struct {
 	MaxRetries  int      // restart cap; 0 = unlimited
 	BackoffMs   int64    // base restart backoff; default 1000
 	BusyboxPath string   // explicit busybox; empty = autodetect
+
+	// SSH access (OpenSSH with post-quantum key exchange):
+	SSH               bool     // enable the OpenSSH server in the guest
+	SSHPort           int      // SSH port; default 22
+	SSHPasswordAuth   bool     // allow password logins over SSH (default: keys only)
+	SSHAuthorizedKeys []string // root authorized keys
+	SSHDPath          string   // explicit sshd on the build host; empty = autodetect
+	SSHDSessionPath   string   // explicit sshd-session; empty = autodetect
+	SSHKeygenPath     string   // explicit ssh-keygen; empty = autodetect
+	RootPassword      string   // root password (hashed into /etc/shadow)
+	RootPasswordFile  string   // read the root password from this file instead
+	OpenSSLPath       string   // openssl binary for password hashing; empty = PATH lookup
 
 	Extraction ExtractionMode
 
@@ -129,6 +143,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			MaxRetries: opts.MaxRetries,
 			BackoffMs:  opts.BackoffMs,
 		},
+		SSH: initconfig.SSHConfig{
+			Enabled:      opts.SSH,
+			Port:         opts.SSHPort,
+			PasswordAuth: opts.SSHPasswordAuth,
+		},
 	}
 	if err := initCfg.Validate(); err != nil {
 		return nil, err
@@ -170,6 +189,57 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		if !bbStatic {
 			warnings = append(warnings, fmt.Sprintf("busybox at %s is not a static ELF binary; shell and guest networking may fail inside the VM — install busybox-static", bbPath))
 		}
+	}
+
+	// SSH access via OpenSSH with post-quantum key exchange.
+	sshEnabled := false
+	sshVersion := ""
+	if opts.SSH {
+		sshdPath, err := ssh.FindSSHD(opts.SSHDPath)
+		if err != nil {
+			return nil, fmt.Errorf("SSH requested: %w", err)
+		}
+		version, err := ssh.CheckVersion(ctx, r, sshdPath)
+		if err != nil {
+			return nil, err
+		}
+		sshVersion = version
+		sessionPath, err := ssh.FindSSHDSession(opts.SSHDSessionPath, sshdPath)
+		if err != nil {
+			return nil, err
+		}
+		keygenPath, err := ssh.FindKeygen(opts.SSHKeygenPath)
+		if err != nil {
+			return nil, err
+		}
+		installer := &ssh.Installer{R: r}
+		if err := installer.Inject(ctx, rootfsDir, ssh.InjectOptions{
+			SSHDPath:        sshdPath,
+			SSHDSessionPath: sessionPath,
+			KeygenPath:      keygenPath,
+			Config:          initCfg.SSH,
+			AuthorizedKeys:  opts.SSHAuthorizedKeys,
+		}); err != nil {
+			return nil, err
+		}
+		sshEnabled = true
+		if opts.SSHPasswordAuth && opts.RootPassword == "" && opts.RootPasswordFile == "" {
+			warnings = append(warnings, "SSH password auth is enabled but no root password was set; only key-based logins will work")
+		}
+	}
+
+	// Root password (hashed into /etc/shadow; plaintext never written).
+	rootPasswordSet := false
+	rootPassword, err := resolveRootPassword(opts)
+	if err != nil {
+		return nil, err
+	}
+	if rootPassword != "" {
+		setter := &rootpw.Setter{R: r, OpenSSLPath: opts.OpenSSLPath}
+		if err := setter.Set(ctx, rootfsDir, rootPassword); err != nil {
+			return nil, fmt.Errorf("set root password: %w", err)
+		}
+		rootPasswordSet = true
 	}
 
 	kernelPath, err := boot.FindKernel(opts.KernelPath)
@@ -282,6 +352,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		Hostname:           opts.Hostname,
 		RestartPolicy:      opts.Restart,
 		BusyboxIncluded:    busyboxIncluded,
+		SSHEnabled:         sshEnabled,
+		SSHPort:            opts.SSHPort,
+		SSHPasswordAuth:    opts.SSHPasswordAuth,
+		SSHServerVersion:   sshVersion,
+		RootPasswordSet:    rootPasswordSet,
 	}
 	for _, p := range imgCfg.Ports() {
 		m.Ports = append(m.Ports, manifest.Port{Number: p.Number, Proto: p.Proto})
@@ -305,6 +380,9 @@ func (o *Options) setDefaults() {
 	}
 	if o.BackoffMs == 0 {
 		o.BackoffMs = 1000
+	}
+	if o.SSHPort == 0 {
+		o.SSHPort = 22
 	}
 }
 
@@ -337,6 +415,15 @@ func validateRuntimeOpts(o Options) error {
 	}
 	if o.MaxRetries < 0 {
 		return fmt.Errorf("max retries must be >= 0")
+	}
+	if o.RootPassword != "" && o.RootPasswordFile != "" {
+		return fmt.Errorf("RootPassword and RootPasswordFile are mutually exclusive")
+	}
+	if o.SSHPasswordAuth && !o.SSH {
+		return fmt.Errorf("SSHPasswordAuth requires SSH to be enabled")
+	}
+	if o.SSHPort < 0 || o.SSHPort > 65535 {
+		return fmt.Errorf("invalid SSH port %d", o.SSHPort)
 	}
 	return nil
 }
@@ -384,6 +471,22 @@ func ensureImage(ctx context.Context, dc *docker.Client, opts Options) (string, 
 		return "", fmt.Errorf("docker build: %w", err)
 	}
 	return tag, nil
+}
+
+// resolveRootPassword returns the root password from the option or its
+// file, trimming a single trailing newline from file content.
+func resolveRootPassword(opts Options) (string, error) {
+	if opts.RootPassword != "" {
+		return opts.RootPassword, nil
+	}
+	if opts.RootPasswordFile == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(opts.RootPasswordFile)
+	if err != nil {
+		return "", fmt.Errorf("read root password file: %w", err)
+	}
+	return strings.TrimSuffix(string(data), "\n"), nil
 }
 
 // extractRootfs unpacks the exported tar into rootfsDir and returns the

@@ -30,6 +30,16 @@ type Config struct {
 	Hostname string        `json:"hostname,omitempty"`
 	Network  NetworkConfig `json:"network,omitempty"`
 	Restart  RestartPolicy `json:"restart,omitempty"`
+	SSH      SSHConfig     `json:"ssh,omitempty"`
+}
+
+// SSHConfig controls the dropbear SSH server inside the guest.
+type SSHConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+	Port    int  `json:"port,omitempty"` // default 22
+	// PasswordAuth allows password logins over SSH. When false, dropbear
+	// runs with -s (public key auth only).
+	PasswordAuth bool `json:"passwordAuth,omitempty"`
 }
 
 // NetworkConfig describes how dockervm-init configures the guest NIC.

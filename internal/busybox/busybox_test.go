@@ -1,36 +1,18 @@
 package busybox
 
 import (
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bkaOG/dockervm/internal/testutil"
 )
 
 // writeTestELF writes a minimal ELF64 header with a single program header of
 // the given type, enough for debug/elf to parse.
 func writeTestELF(t *testing.T, path string, progType uint32) {
 	t.Helper()
-	buf := make([]byte, 64+56)
-	// e_ident
-	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
-	buf[4] = 2 // EI_CLASS: 64-bit
-	buf[5] = 1 // EI_DATA: little endian
-	buf[6] = 1 // EI_VERSION
-	le := binary.LittleEndian
-	le.PutUint16(buf[16:18], 2)  // e_type: EXEC
-	le.PutUint16(buf[18:20], 62) // e_machine: x86-64
-	le.PutUint32(buf[20:24], 1)  // e_version
-	le.PutUint64(buf[32:40], 64) // e_phoff
-	le.PutUint16(buf[52:54], 64) // e_ehsize
-	le.PutUint16(buf[54:56], 56) // e_phentsize
-	le.PutUint16(buf[56:58], 1)  // e_phnum
-	// program header at offset 64
-	ph := buf[64:]
-	le.PutUint32(ph[0:4], progType)
-	if err := os.WriteFile(path, buf, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteTestELF(t, path, progType)
 }
 
 func TestIsStaticELF(t *testing.T) {

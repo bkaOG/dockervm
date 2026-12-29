@@ -69,23 +69,30 @@ exit 0
 // Find locates a busybox binary. An explicit path wins; otherwise well-known
 // locations are searched, preferring static binaries.
 func Find(explicit string) (path string, static bool, err error) {
+	return FindLike(explicit, "busybox", []string{
+		"/usr/lib/initramfs-tools/bin/busybox", // Debian/Ubuntu static busybox
+		"/bin/busybox",
+		"/usr/bin/busybox",
+		"/sbin/busybox",
+		"/usr/sbin/busybox",
+	})
+}
+
+// FindLike locates a binary by name. An explicit path wins; otherwise the
+// candidate paths are searched, preferring static ELF binaries. When an
+// explicit path is given but its ELF type cannot be verified, it is returned
+// with static=false and no error so the caller can decide how to warn.
+func FindLike(explicit, name string, candidates []string) (path string, static bool, err error) {
 	if explicit != "" {
 		st, err := os.Stat(explicit)
 		if err != nil || !st.Mode().IsRegular() {
-			return "", false, fmt.Errorf("busybox not found at %s", explicit)
+			return "", false, fmt.Errorf("%s not found at %s", name, explicit)
 		}
 		s, err := IsStaticELF(explicit)
 		if err != nil {
 			return explicit, false, nil // unverifiable; caller decides
 		}
 		return explicit, s, nil
-	}
-	candidates := []string{
-		"/usr/lib/initramfs-tools/bin/busybox", // Debian/Ubuntu static busybox
-		"/bin/busybox",
-		"/usr/bin/busybox",
-		"/sbin/busybox",
-		"/usr/sbin/busybox",
 	}
 	for _, c := range candidates {
 		st, err := os.Stat(c)
@@ -101,7 +108,7 @@ func Find(explicit string) (path string, static bool, err error) {
 		}
 	}
 	if path == "" {
-		return "", false, fmt.Errorf("no busybox found in %v; install busybox-static or pass --busybox", candidates)
+		return "", false, fmt.Errorf("no %s found in %v; install it or pass an explicit path", name, candidates)
 	}
 	return path, static, nil
 }

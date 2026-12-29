@@ -74,6 +74,17 @@ func TestApplyOverrides(t *testing.T) {
 	if cfg2.Network.Mode != "none" {
 		t.Errorf("mode = %q, want none", cfg2.Network.Mode)
 	}
+
+	// SSH override toggles the server at boot.
+	cfg3 := initconfig.Config{SSH: initconfig.SSHConfig{Enabled: true}}
+	applyOverrides(&cfg3, map[string]string{"dockervm.ssh": "0"})
+	if cfg3.SSH.Enabled {
+		t.Error("dockervm.ssh=0 should disable SSH")
+	}
+	applyOverrides(&cfg3, map[string]string{"dockervm.ssh": "1"})
+	if !cfg3.SSH.Enabled {
+		t.Error("dockervm.ssh=1 should enable SSH")
+	}
 }
 
 func TestFirstNonLoInterface(t *testing.T) {

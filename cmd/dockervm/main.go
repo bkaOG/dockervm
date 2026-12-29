@@ -128,6 +128,16 @@ func cmdBuild(args []string) int {
 	maxRetries := fs.Int("restart-max-retries", 0, "maximum restart attempts; 0 = unlimited")
 	backoff := fs.Duration("restart-backoff", time.Second, "base delay between restarts (doubles each attempt, capped at 30s)")
 	busyboxPath := fs.String("busybox", "", "static busybox binary to inject (default: autodetect); provides the guest shell and network tooling")
+	sshEnable := fs.Bool("ssh", false, "enable the OpenSSH server in the guest (requires OpenSSH >= 10.0 on the build host for post-quantum KEX)")
+	sshPort := fs.Int("ssh-port", 22, "SSH port")
+	sshPasswordAuth := fs.Bool("ssh-password-auth", false, "allow password logins over SSH (default: public key only)")
+	sshdPath := fs.String("sshd", "", "sshd binary on the build host (default: autodetect)")
+	sshdSessionPath := fs.String("sshd-session", "", "sshd-session binary (default: autodetect near sshd and in common libexec paths)")
+	sshKeygenPath := fs.String("ssh-keygen", "", "ssh-keygen binary for host key generation (default: autodetect)")
+	rootPassword := fs.String("root-password", "", "root password (hashed into /etc/shadow; prefer --root-password-file to avoid shell history)")
+	rootPasswordFile := fs.String("root-password-file", "", "file containing the root password")
+	var sshKeys stringListFlag
+	fs.Var(&sshKeys, "ssh-authorized-key", "root SSH authorized key (repeatable); prefix with @ to read keys from a file, one per line")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: dockervm build (-f Dockerfile | --image REF) -o DIR [flags]\n\n")
 		fs.PrintDefaults()
@@ -164,32 +174,46 @@ func cmdBuild(args []string) int {
 		fmt.Fprintf(os.Stderr, "build: invalid --format %q (want raw, qcow2, or both)\n", *formats)
 		return 2
 	}
+	authorizedKeys, err := resolveKeys(sshKeys)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build: %v\n", err)
+		return 2
+	}
 
 	res, err := build.Run(context.Background(), build.Options{
-		Dockerfile:      *dockerfile,
-		ContextDir:      *contextDir,
-		Image:           *image,
-		Tag:             *tag,
-		OutputDir:       *output,
-		DiskSize:        diskBytes,
-		ESPSize:         espBytes,
-		Formats:         formatList,
-		KernelPath:      *kernel,
-		InitramfsPath:   *initramfs,
-		SystemdBootPath: *systemdBoot,
-		InitBinaryPath:  *initBinary,
-		ExtraCmdline:    strings.Fields(*extraCmdline),
-		NetworkMode:     *network,
-		StaticIP:        *staticIP,
-		Gateway:         *gateway,
-		DNS:             splitNonEmpty(*dns),
-		Hostname:        *hostname,
-		Restart:         *restart,
-		MaxRetries:      *maxRetries,
-		BackoffMs:       backoff.Milliseconds(),
-		BusyboxPath:     *busyboxPath,
-		Extraction:      build.ExtractionMode(*extraction),
-		Stdout:          os.Stdout,
+		Dockerfile:        *dockerfile,
+		ContextDir:        *contextDir,
+		Image:             *image,
+		Tag:               *tag,
+		OutputDir:         *output,
+		DiskSize:          diskBytes,
+		ESPSize:           espBytes,
+		Formats:           formatList,
+		KernelPath:        *kernel,
+		InitramfsPath:     *initramfs,
+		SystemdBootPath:   *systemdBoot,
+		InitBinaryPath:    *initBinary,
+		ExtraCmdline:      strings.Fields(*extraCmdline),
+		NetworkMode:       *network,
+		StaticIP:          *staticIP,
+		Gateway:           *gateway,
+		DNS:               splitNonEmpty(*dns),
+		Hostname:          *hostname,
+		Restart:           *restart,
+		MaxRetries:        *maxRetries,
+		BackoffMs:         backoff.Milliseconds(),
+		BusyboxPath:       *busyboxPath,
+		SSH:               *sshEnable,
+		SSHPort:           *sshPort,
+		SSHPasswordAuth:   *sshPasswordAuth,
+		SSHDPath:          *sshdPath,
+		SSHDSessionPath:   *sshdSessionPath,
+		SSHKeygenPath:     *sshKeygenPath,
+		SSHAuthorizedKeys: authorizedKeys,
+		RootPassword:      *rootPassword,
+		RootPasswordFile:  *rootPasswordFile,
+		Extraction:        build.ExtractionMode(*extraction),
+		Stdout:            os.Stdout,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build: %v\n", err)
@@ -490,6 +514,41 @@ func splitNonEmpty(s string) []string {
 		}
 	}
 	return out
+}
+
+// stringListFlag collects a repeatable string flag.
+type stringListFlag []string
+
+func (s *stringListFlag) String() string { return strings.Join(*s, ",") }
+
+func (s *stringListFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// resolveKeys expands authorized-key flag values: entries prefixed with @
+// are read from a file (one key per line), everything else is used as-is.
+func resolveKeys(values []string) ([]string, error) {
+	var out []string
+	for _, v := range values {
+		if strings.HasPrefix(v, "@") {
+			path := strings.TrimPrefix(v, "@")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("read authorized keys file %s: %w", path, err)
+			}
+			for _, line := range strings.Split(string(data), "\n") {
+				if line = strings.TrimSpace(line); line != "" {
+					out = append(out, line)
+				}
+			}
+			continue
+		}
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out, nil
 }
 
 // sanitizeName converts an image reference into a job/VM-name-safe string.
