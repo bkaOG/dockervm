@@ -35,6 +35,7 @@ type BuildSection struct {
 	Context     string `yaml:"context"`
 	Tag         string `yaml:"tag"`
 	Output      string `yaml:"output"`
+	Arch        string `yaml:"arch"`
 	DiskSize    string `yaml:"diskSize"`
 	ESPSize     string `yaml:"espSize"`
 	Format      string `yaml:"format"`

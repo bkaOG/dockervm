@@ -3,18 +3,37 @@ package main
 import (
 	"os"
 	"os/exec"
+	"time"
 
 	"github.com/bkaOG/dockervm/internal/initconfig"
 	"github.com/bkaOG/dockervm/internal/ssh"
 )
 
-// bgService is a background daemon (e.g. sshd) that dockervm-init supervises
-// alongside the workload: if it exits, it is restarted unless a shutdown is
-// in progress.
+// bgService is a background daemon (e.g. sshd, udhcpc) that dockervm-init
+// supervises alongside the workload: if it exits, it is restarted with
+// exponential backoff unless a shutdown is in progress.
 type bgService struct {
 	name  string
 	cmd   *exec.Cmd
 	start func() (*exec.Cmd, error)
+
+	// failures counts consecutive restart attempts; nextRetry is the
+	// earliest time the next restart may happen (zero = due immediately).
+	failures  int
+	nextRetry time.Time
+}
+
+// serviceBackoff returns the delay before restarting a failed background
+// service: 1s, 2s, 4s, ... capped at 30s.
+func serviceBackoff(failures int) time.Duration {
+	d := time.Second
+	for i := 1; i < failures && d < 30*time.Second; i++ {
+		d *= 2
+	}
+	if d > 30*time.Second {
+		return 30 * time.Second
+	}
+	return d
 }
 
 // sshdArgs builds the sshd argument list: foreground mode (-D) so init can

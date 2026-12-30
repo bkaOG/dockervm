@@ -14,6 +14,7 @@ import (
 	"github.com/bkaOG/dockervm/internal/rootpw"
 	"github.com/bkaOG/dockervm/internal/runner"
 	"github.com/bkaOG/dockervm/internal/ssh"
+	"github.com/bkaOG/dockervm/internal/testutil"
 )
 
 // TestMain silences slog output during tests (the pipeline logs phases via
@@ -28,6 +29,14 @@ func writeFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// writeGuestELF writes a minimal static x86-64 ELF so the pipeline's
+// architecture validation accepts the fake guest binary (init, busybox,
+// sshd must be real ELF files of the target arch).
+func writeGuestELF(t *testing.T, path string) {
+	t.Helper()
+	testutil.WriteTestELF(t, path, 1) // PT_LOAD: static
 }
 
 func cmdKey(name string, args ...string) string {
@@ -45,8 +54,9 @@ func TestPipeline(t *testing.T) {
 	busyboxBin := filepath.Join(tmp, "busybox")
 	writeFile(t, kernel, "fake-kernel")
 	writeFile(t, systemdBoot, "fake-boot")
-	writeFile(t, initBin, "fake-init")
-	writeFile(t, busyboxBin, "fake-busybox") // not an ELF: exercises the warning path
+	writeGuestELF(t, initBin)
+	// Dynamic ELF (PT_INTERP): exercises the not-static busybox warning path.
+	testutil.WriteTestELF(t, busyboxBin, 3)
 
 	outDir := filepath.Join(tmp, "out")
 
@@ -264,8 +274,8 @@ func TestPipelineFromDockerfile(t *testing.T) {
 	busyboxBin := filepath.Join(tmp, "busybox")
 	writeFile(t, kernel, "k")
 	writeFile(t, systemdBoot, "b")
-	writeFile(t, initBin, "i")
-	writeFile(t, busyboxBin, "bb")
+	writeGuestELF(t, initBin)
+	writeGuestELF(t, busyboxBin)
 	dockerfile := filepath.Join(tmp, "Dockerfile")
 	writeFile(t, dockerfile, "FROM scratch\n")
 
@@ -459,8 +469,11 @@ func TestPipelineSSH(t *testing.T) {
 	sshdSession := filepath.Join(tmp, "sshd-session")
 	sshKeygen := filepath.Join(tmp, "ssh-keygen")
 	libcrypto := filepath.Join(tmp, "libcrypto.so.3")
-	for _, p := range []string{kernel, systemdBoot, initBin, busyboxBin, sshd, sshdSession, sshKeygen, libcrypto} {
+	for _, p := range []string{kernel, systemdBoot, sshdSession, sshKeygen, libcrypto} {
 		writeFile(t, p, "fake-"+filepath.Base(p))
+	}
+	for _, p := range []string{initBin, busyboxBin, sshd} {
+		writeGuestELF(t, p)
 	}
 
 	lddOut := "linux-vdso.so.1 (0x00007ffd)\n\tlibcrypto.so.3 => " + libcrypto + " (0x00007f)\n"
@@ -574,8 +587,11 @@ func TestPipelineSSHLegacyVersion(t *testing.T) {
 	busyboxBin := filepath.Join(tmp, "busybox")
 	sshd := filepath.Join(tmp, "sshd")
 	sshKeygen := filepath.Join(tmp, "ssh-keygen")
-	for _, p := range []string{kernel, systemdBoot, initBin, busyboxBin, sshd, sshKeygen} {
+	for _, p := range []string{kernel, systemdBoot, sshKeygen} {
 		writeFile(t, p, "fake-"+filepath.Base(p))
+	}
+	for _, p := range []string{initBin, busyboxBin, sshd} {
+		writeGuestELF(t, p)
 	}
 
 	var cfgContent string
@@ -645,8 +661,8 @@ func TestPipelineSSHTooOld(t *testing.T) {
 	tmp := t.TempDir()
 	sshd := filepath.Join(tmp, "sshd")
 	initBin := filepath.Join(tmp, "dockervm-init")
-	writeFile(t, sshd, "fake-sshd")
-	writeFile(t, initBin, "fake-init")
+	writeGuestELF(t, sshd)
+	writeGuestELF(t, initBin)
 	fake := &runner.Fake{
 		Outputs: map[string][]byte{
 			cmdKey("docker", "image", "inspect", "img"):                                 []byte(`[{}]`),
@@ -684,7 +700,7 @@ func TestPipelineNetworkNoneWithoutBusybox(t *testing.T) {
 	initBin := filepath.Join(tmp, "dockervm-init")
 	writeFile(t, kernel, "k")
 	writeFile(t, systemdBoot, "b")
-	writeFile(t, initBin, "i")
+	writeGuestELF(t, initBin)
 
 	fake := &runner.Fake{
 		Outputs: map[string][]byte{
@@ -717,5 +733,190 @@ func TestPipelineNetworkNoneWithoutBusybox(t *testing.T) {
 	}
 	if res.Manifest.NetworkMode != "none" {
 		t.Errorf("NetworkMode = %q", res.Manifest.NetworkMode)
+	}
+}
+
+func TestRuntimeWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		opts         Options
+		rootPassword string
+		want         []string
+		notWant      []string
+	}{
+		{
+			name:    "ssh without any auth method warns about lockout and shared host keys",
+			opts:    Options{SSH: true},
+			want:    []string{"shares the same host keys", "nobody will be able to log in"},
+			notWant: []string{"password auth is enabled"},
+		},
+		{
+			name:    "ssh with authorized key: no lockout warning",
+			opts:    Options{SSH: true, SSHAuthorizedKeys: []string{"ssh-ed25519 AAAA x"}},
+			want:    []string{"shares the same host keys"},
+			notWant: []string{"nobody will be able to log in"},
+		},
+		{
+			name:         "ssh with root password: no lockout warning",
+			opts:         Options{SSH: true},
+			rootPassword: "secret",
+			notWant:      []string{"nobody will be able to log in"},
+		},
+		{
+			name: "password auth without password warns",
+			opts: Options{SSH: true, SSHPasswordAuth: true, SSHAuthorizedKeys: []string{"k"}},
+			want: []string{"password auth is enabled but no root password"},
+		},
+		{
+			name: "empty password file warns",
+			opts: Options{RootPasswordFile: "/tmp/empty.txt"},
+			want: []string{"empty; no root password will be set"},
+		},
+		{
+			name:    "no ssh and no password file: no warnings",
+			opts:    Options{},
+			notWant: []string{"SSH", "root password"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := runtimeWarnings(tc.opts, tc.rootPassword)
+			joined := strings.Join(w, "\n")
+			for _, want := range tc.want {
+				if !strings.Contains(joined, want) {
+					t.Errorf("warnings missing %q:\n%s", want, joined)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(joined, notWant) {
+					t.Errorf("warnings unexpectedly contain %q:\n%s", notWant, joined)
+				}
+			}
+		})
+	}
+}
+
+// TestPipelineAArch64 verifies a full aarch64 build: arch-appropriate ELF
+// fixtures are accepted, the manifest records the arch, the kernel cmdline
+// uses ttyAMA0, and the ESP bootloader lands at BOOTAA64.EFI.
+func TestPipelineAArch64(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "Image")
+	systemdBoot := filepath.Join(tmp, "systemd-bootaa64.efi")
+	initBin := filepath.Join(tmp, "dockervm-init")
+	busyboxBin := filepath.Join(tmp, "busybox")
+	writeFile(t, kernel, "fake-kernel")
+	writeFile(t, systemdBoot, "fake-boot")
+	testutil.WriteTestELFMachine(t, initBin, 1, 183) // EM_AARCH64
+	testutil.WriteTestELFMachine(t, busyboxBin, 1, 183)
+
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+		},
+	}
+	res, err := Run(context.Background(), Options{
+		Image:           "img",
+		Arch:            "aarch64",
+		OutputDir:       filepath.Join(tmp, "out"),
+		DiskSize:        128 << 20,
+		ESPSize:         32 << 20,
+		Formats:         []string{"raw"},
+		KernelPath:      kernel,
+		SystemdBootPath: systemdBoot,
+		InitBinaryPath:  initBin,
+		BusyboxPath:     busyboxBin,
+		Extraction:      ExtractionPlain,
+		R:               fake,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Manifest.Arch != "aarch64" {
+		t.Errorf("manifest Arch = %q, want aarch64", res.Manifest.Arch)
+	}
+	if !strings.Contains(res.Manifest.KernelCmdline, "console=ttyAMA0") {
+		t.Errorf("aarch64 cmdline missing console=ttyAMA0: %q", res.Manifest.KernelCmdline)
+	}
+	var foundAA64, foundX64 bool
+	for _, c := range fake.Commands() {
+		if strings.Contains(c, "::/EFI/BOOT/BOOTAA64.EFI") {
+			foundAA64 = true
+		}
+		if strings.Contains(c, "BOOTX64.EFI") {
+			foundX64 = true
+		}
+	}
+	if !foundAA64 {
+		t.Error("no mcopy of the aarch64 bootloader (BOOTAA64.EFI) found")
+	}
+	if foundX64 {
+		t.Error("aarch64 build must not place BOOTX64.EFI")
+	}
+}
+
+func TestPipelineArchMismatch(t *testing.T) {
+	tmp := t.TempDir()
+	initBin := filepath.Join(tmp, "dockervm-init")
+	testutil.WriteTestELF(t, initBin, 1) // x86-64 binary
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+		},
+	}
+	_, err := Run(context.Background(), Options{
+		Image:           "img",
+		Arch:            "aarch64",
+		OutputDir:       filepath.Join(tmp, "out"),
+		DiskSize:        128 << 20,
+		ESPSize:         32 << 20,
+		Formats:         []string{"raw"},
+		KernelPath:      filepath.Join(tmp, "Image"),
+		SystemdBootPath: filepath.Join(tmp, "boot.efi"),
+		InitBinaryPath:  initBin,
+		NetworkMode:     "none",
+		Extraction:      ExtractionPlain,
+		R:               fake,
+	})
+	if err == nil || !strings.Contains(err.Error(), "arch mismatch") {
+		t.Errorf("expected arch mismatch error, got %v", err)
+	}
+}
+
+func TestPipelineProgressOutput(t *testing.T) {
+	tmp := t.TempDir()
+	kernel := filepath.Join(tmp, "vmlinuz")
+	systemdBoot := filepath.Join(tmp, "boot.efi")
+	initBin := filepath.Join(tmp, "dockervm-init")
+	writeFile(t, kernel, "k")
+	writeFile(t, systemdBoot, "b")
+	writeGuestELF(t, initBin)
+	var progress strings.Builder
+	fake := &runner.Fake{
+		Outputs: map[string][]byte{
+			cmdKey("docker", "image", "inspect", "img", "--format", "{{json .Config}}"): []byte(`{"Cmd":["/bin/app"]}`),
+		},
+	}
+	_, err := Run(context.Background(), Options{
+		Image:           "img",
+		OutputDir:       filepath.Join(tmp, "out"),
+		DiskSize:        128 << 20,
+		ESPSize:         32 << 20,
+		Formats:         []string{"raw"},
+		KernelPath:      kernel,
+		SystemdBootPath: systemdBoot,
+		InitBinaryPath:  initBin,
+		NetworkMode:     "none",
+		Extraction:      ExtractionPlain,
+		R:               fake,
+		Progress:        &progress,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	out := progress.String()
+	for _, want := range []string{"==> ensuring docker image", "==> exporting root filesystem", "==> building disk image", "build finished in"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("progress output missing %q:\n%s", want, out)
+		}
 	}
 }

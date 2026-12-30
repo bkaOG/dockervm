@@ -4,6 +4,7 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/bkaOG/dockervm/internal/initconfig"
 	"github.com/bkaOG/dockervm/internal/ssh"
@@ -25,5 +26,22 @@ func TestStartSSHDMissingBinary(t *testing.T) {
 	}
 	if svc := startSSHD(initconfig.SSHConfig{Enabled: true}); svc != nil {
 		t.Error("expected nil service when sshd is missing")
+	}
+}
+
+func TestServiceBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		failures int
+		want     time.Duration
+	}{
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{3, 4 * time.Second},
+		{10, 30 * time.Second}, // capped
+		{100, 30 * time.Second},
+	} {
+		if got := serviceBackoff(tc.failures); got != tc.want {
+			t.Errorf("serviceBackoff(%d) = %s, want %s", tc.failures, got, tc.want)
+		}
 	}
 }

@@ -11,6 +11,14 @@
    The raw/qcow2 images can also be imported into other hypervisors manually
    (e.g. Proxmox `qm importdisk`).
 4. Builds must run **without root** on the build host (no mounts, no loop devices).
+5. Images target **x86-64 or aarch64** (`--arch`, default: build host's arch).
+   The target arch selects the ESP bootloader path (BOOTX64.EFI /
+   BOOTAA64.EFI), bootloader/firmware candidates, kernel console
+   (ttyS0 / ttyAMA0), and QEMU binary/machine (qemu-system-x86_64/q35 /
+   qemu-system-aarch64/virt) — centralized in `internal/arch`. Guest
+   binaries (dockervm-init, busybox, sshd) are ELF-checked against the
+   target arch so cross-arch mistakes fail loudly instead of producing
+   unbootable images.
 
 Non-goals (for now): running Docker *inside* the VM, live migration, GPU passthrough,
 Windows images, daemonless image builds (skopeo/umoci support is a possible later addition).
@@ -64,13 +72,15 @@ Windows images, daemonless image builds (skopeo/umoci support is a possible late
 
 ## Boot chain
 
-1. UEFI firmware (OVMF) loads `EFI/BOOT/BOOTX64.EFI` — the UEFI *fallback path*, so no
+1. UEFI firmware (OVMF/AAVMF) loads `EFI/BOOT/BOOTX64.EFI` (x86-64) or
+   `EFI/BOOT/BOOTAA64.EFI` (aarch64) — the UEFI *fallback path*, so no
    NVRAM/efibootmgr setup is needed on any target (QEMU, Nomad host, or any other hypervisor).
 2. systemd-boot reads `loader/entries/dockervm.conf` and boots the kernel with:
 
    ```
    root=PARTUUID=<uuid> rootfstype=ext4 rw rootwait init=/dockervm-init console=ttyS0
    ```
+   (aarch64 images use `console=ttyAMA0`; the cmdline is generated per target arch.)
 
 3. `dockervm-init` (static Go binary, PID 1 inside the VM):
    - mounts `/proc`, `/sys`, `/dev` (devtmpfs), `/tmp`, `/run`, and `devpts`
@@ -142,6 +152,14 @@ via an `artifact` stanza and execs QEMU with the same argument construction as
 natively, so clients need no qemu-img. Format selection is **strict** for Nomad: if the
 requested format is missing from the build output, generation fails instead of silently
 falling back, because the artifact URL and the drive path must agree.
+
+**Job type** is derived from the image's restart policy (recorded in the manifest):
+`restart.always` → `type = "service"` (the VM runs forever; Nomad restarts it if it
+dies), while `on-failure`/`no` → `type = "batch"`. This matters because the guest
+powers off when a one-shot workload finishes: as a *service*, Nomad would rerun the
+finished workload; as a *batch* job, a clean poweroff marks the job completed. The QEMU
+binary and machine type come from the manifest's arch field, so clients must match the
+image architecture.
 
 **Boot modes**: by default the all-in-one disk image is booted via OVMF — kernel and
 bootloader live in the image's EFI system partition, so only the disk artifact is
@@ -237,6 +255,8 @@ server is simply reachable at `<vm-ip>:<port>` — `ssh root@<vm-ip>`.
 cmd/dockervm/        CLI: build, run, nomad
 cmd/dockervm-init/   static PID-1 init injected into the VM
 internal/
+  arch/              target architectures: ESP paths, firmware/bootloader candidates,
+                     console, QEMU binary/machine, ELF arch validation
   build/             end-to-end pipeline orchestration
   config/            YAML config file schema, strict loading, discovery
   help/              versatile help data + text/markdown/JSON/LLM renderers
@@ -336,4 +356,25 @@ The CLI uses structured logging (`log/slog`, stdlib) via `internal/logging`:
   flags, audit logging targets.
 - Firmware-assisted secure boot / UKI packaging (single signed EFI binary per VM).
 - virtio-fs instead of a block rootfs for faster builds and smaller images.
-- ARM64 (aarch64) target support.
+- Workload exit-code propagation to the host (QEMU `isa-debug-exit` device + a guest
+  port write) so `dockervm run` and Nomad can distinguish success from failure;
+  today QEMU exits 0 on every guest poweroff.
+- Graceful guest shutdown on `nomad stop` (QMP `system_powerdown` + a guest power
+  button handler); today stopping the task kills QEMU without guest cleanup.
+- Kernel `panic=-1` cmdline so panics reboot into `-no-reboot` (QEMU exits) instead
+  of hanging forever.
+
+## Known caveats
+
+- **Cross-arch builds**: guest binaries must match `--arch` (verified via ELF
+  headers at build time). Use the matching dist tarball's `dockervm-init`, a
+  target-arch static busybox (`--busybox`), and note that `--ssh` injection needs
+  a target-arch `sshd` (build on an ARM host for aarch64 images with SSH).
+  aarch64 direct kernel boot expects an uncompressed `Image`.
+- **Busybox applets replace same-named image binaries** (e.g. the image's
+  `/bin/sh`) with busybox symlinks; entrypoints depending on the original tools
+  may behave differently.
+- **SSH host keys are build-time** and shared by all VMs from one image (warning
+  emitted at build); per-boot keys are future work above.
+- **udhcpc and sshd are supervised with exponential backoff** (1s…30s); a
+  persistently failing service keeps retrying rather than hot-looping or giving up.

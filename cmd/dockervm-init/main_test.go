@@ -81,3 +81,16 @@ func TestParseUserInvalid(t *testing.T) {
 		t.Error("expected error for unknown user name")
 	}
 }
+
+func TestParseUserRootPrimaryGroup(t *testing.T) {
+	// Named users take their primary gid from /etc/passwd field 4 (Docker
+	// semantics) instead of defaulting to gid == uid. root is 0:0 on
+	// virtually every Linux host; skip where the lookup is unavailable.
+	cred, err := parseUser("root")
+	if err != nil {
+		t.Skipf("root not resolvable on this host: %v", err)
+	}
+	if cred.Uid != 0 || cred.Gid != 0 {
+		t.Errorf("parseUser(root) = %d:%d, want 0:0", cred.Uid, cred.Gid)
+	}
+}

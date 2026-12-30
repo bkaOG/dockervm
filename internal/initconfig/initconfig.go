@@ -33,12 +33,12 @@ type Config struct {
 	SSH      SSHConfig     `json:"ssh,omitempty"`
 }
 
-// SSHConfig controls the dropbear SSH server inside the guest.
+// SSHConfig controls the OpenSSH server inside the guest.
 type SSHConfig struct {
 	Enabled bool `json:"enabled,omitempty"`
 	Port    int  `json:"port,omitempty"` // default 22
-	// PasswordAuth allows password logins over SSH. When false, dropbear
-	// runs with -s (public key auth only).
+	// PasswordAuth allows password logins over SSH. When false, sshd_config
+	// is generated with PasswordAuthentication no (public key auth only).
 	PasswordAuth bool `json:"passwordAuth,omitempty"`
 }
 

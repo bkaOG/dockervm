@@ -19,7 +19,7 @@ var conventions = []string{
 	"Networking is LAN bridge only: the VM attaches to a host bridge and gets a real LAN IP (guest DHCP or static). No NAT/port-forwarding. The host needs an existing bridge and qemu-bridge-helper permission.",
 	"dockervm-init must sit next to the dockervm binary (or in PATH); it is injected into every image as PID 1.",
 	"Root passwords are hashed on the build host (openssl SHA-512 crypt) and only the hash is stored; prefer --root-password-file / rootPasswordFile over CLI/config plaintext.",
-	"SSH requires OpenSSH >= 10.0 on the build host for post-quantum key exchange (mlkem768x25519-sha256). PQ covers key exchange only; signatures remain classical.",
+	"SSH requires OpenSSH >= 9.0 on the build host for post-quantum key exchange (sntrup761x25519-sha512 since 9.0, mlkem768x25519-sha256 since 9.9). PQ covers key exchange only; signatures remain classical.",
 }
 
 var loggingFlagDocs = []FlagDoc{
@@ -43,6 +43,7 @@ conversion. Outputs land in DIR with a build-manifest.json.`,
 			{"f", "string", "", "Dockerfile to build (exactly one of -f/--image)", "build.dockerfile"},
 			{"image", "string", "", "Existing image reference to convert", "build.image"},
 			{"o", "string", "", "Output directory (required)", "build.output"},
+			{"arch", "string", "", "Target architecture: x86_64 or aarch64 (default: host arch)", "build.arch"},
 			{"disk-size", "size", "2G", "Total virtual disk size", "build.diskSize"},
 			{"esp-size", "size", "128M", "EFI system partition size", "build.espSize"},
 			{"format", "string", "raw", "Output format: raw, qcow2, or both", "build.format"},
@@ -64,7 +65,7 @@ conversion. Outputs land in DIR with a build-manifest.json.`,
 			{"restart-backoff", "duration", "1s", "Base restart delay (doubles per attempt, capped at 30s)", "build.restart.backoff"},
 			{"busybox", "string", "", "Static busybox binary to inject (default: autodetect)", "build.busybox"},
 			{"openssl", "string", "", "openssl binary for password hashing (default: PATH lookup)", "build.openssl"},
-			{"ssh", "bool", "false", "Enable OpenSSH in the guest (needs OpenSSH >= 10.0 for PQ KEX)", "build.ssh.enabled"},
+			{"ssh", "bool", "false", "Enable OpenSSH in the guest (needs OpenSSH >= 9.0; mlkem768 PQ KEX needs >= 9.9)", "build.ssh.enabled"},
 			{"ssh-port", "int", "22", "SSH port", "build.ssh.port"},
 			{"ssh-password-auth", "bool", "false", "Allow password logins over SSH (default: keys only)", "build.ssh.passwordAuth"},
 			{"ssh-authorized-key", "list", "", "Root authorized key (repeatable, combined with config; @file supported)", "build.ssh.authorizedKeys"},
@@ -73,6 +74,7 @@ conversion. Outputs land in DIR with a build-manifest.json.`,
 			{"ssh-keygen", "string", "", "ssh-keygen binary for host keys (default: autodetect)", "build.ssh.sshKeygen"},
 			{"root-password", "string", "", "Root password (hashed into /etc/shadow; prefer the file variant)", "build.rootPassword"},
 			{"root-password-file", "string", "", "File containing the root password", "build.rootPasswordFile"},
+			{"quiet", "bool", "false", "Suppress progress output (step lines on stderr)", ""},
 		},
 		Examples: []string{
 			"dockervm build -f Dockerfile -o out/myapp --disk-size 2G --format both",
@@ -172,6 +174,7 @@ var configFields = []FieldDoc{
 	{"build.context", "string", "Docker build context (default: Dockerfile directory)"},
 	{"build.tag", "string", "Tag for the built image"},
 	{"build.output", "string", "Output directory"},
+	{"build.arch", "string", "Target architecture: x86_64 or aarch64 (default: host arch)"},
 	{"build.diskSize", "size", "Total virtual disk size, e.g. 2G"},
 	{"build.espSize", "size", "EFI system partition size, e.g. 128M"},
 	{"build.format", "string", "raw, qcow2, or both"},
@@ -233,6 +236,7 @@ build:
   diskSize: 2G
   espSize: 128M
   format: both                 # raw | qcow2 | both
+  # arch: aarch64              # x86_64 | aarch64 (default: host arch)
   hostname: dockervm
   network:
     mode: dhcp                 # dhcp | static | none
@@ -244,7 +248,7 @@ build:
     maxRetries: 0              # 0 = unlimited
     backoff: 1s
   ssh:
-    enabled: true              # needs OpenSSH >= 10.0 on the build host
+    enabled: true              # needs OpenSSH >= 9.0 on the build host (mlkem768: >= 9.9)
     port: 22
     passwordAuth: false
     authorizedKeys:

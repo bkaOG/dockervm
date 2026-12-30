@@ -5,13 +5,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bkaOG/dockervm/internal/arch"
 )
 
 func TestKernelCmdline(t *testing.T) {
-	got := KernelCmdline("abc-123", []string{"quiet", "loglevel=3"})
+	got := KernelCmdline("abc-123", []string{"quiet", "loglevel=3"}, arch.X86_64)
 	want := "root=PARTUUID=abc-123 rootfstype=ext4 rw rootwait init=/dockervm-init console=ttyS0 quiet loglevel=3"
 	if got != want {
 		t.Errorf("KernelCmdline = %q, want %q", got, want)
+	}
+	aa64 := KernelCmdline("abc-123", nil, arch.AArch64)
+	if !strings.Contains(aa64, "console=ttyAMA0") {
+		t.Errorf("aarch64 KernelCmdline missing console=ttyAMA0: %q", aa64)
+	}
+	if strings.Contains(aa64, "ttyS0") {
+		t.Errorf("aarch64 KernelCmdline must not use ttyS0: %q", aa64)
 	}
 }
 
@@ -49,14 +58,14 @@ func TestFindKernelExplicit(t *testing.T) {
 	if err := os.WriteFile(k, []byte("kernel"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := FindKernel(k)
+	got, err := FindKernel(k, arch.X86_64)
 	if err != nil {
 		t.Fatalf("FindKernel: %v", err)
 	}
 	if got != k {
 		t.Errorf("FindKernel = %q, want %q", got, k)
 	}
-	if _, err := FindKernel(filepath.Join(dir, "missing")); err == nil {
+	if _, err := FindKernel(filepath.Join(dir, "missing"), arch.X86_64); err == nil {
 		t.Error("expected error for missing explicit kernel")
 	}
 }
@@ -67,14 +76,14 @@ func TestFindSystemdBootExplicit(t *testing.T) {
 	if err := os.WriteFile(b, []byte("boot"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := FindSystemdBoot(b)
+	got, err := FindSystemdBoot(b, arch.X86_64)
 	if err != nil {
 		t.Fatalf("FindSystemdBoot: %v", err)
 	}
 	if got != b {
 		t.Errorf("FindSystemdBoot = %q, want %q", got, b)
 	}
-	if _, err := FindSystemdBoot(filepath.Join(dir, "missing.efi")); err == nil {
+	if _, err := FindSystemdBoot(filepath.Join(dir, "missing.efi"), arch.X86_64); err == nil {
 		t.Error("expected error for missing explicit systemd-boot")
 	}
 }
@@ -85,7 +94,7 @@ func TestFindOVMFExplicit(t *testing.T) {
 	if err := os.WriteFile(f, []byte("fw"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := FindOVMF(f)
+	got, err := FindOVMF(f, arch.X86_64)
 	if err != nil {
 		t.Fatalf("FindOVMF: %v", err)
 	}

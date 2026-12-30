@@ -16,6 +16,7 @@ package ssh
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -370,14 +371,15 @@ func (i *Installer) Inject(ctx context.Context, rootfs string, opts InjectOption
 	return nil
 }
 
-// copyInto copies the host file src to dst inside the rootfs, preserving
-// the permission bits.
+// copyInto copies the host file src to dst inside the rootfs, streaming the
+// content and preserving the permission bits.
 func copyInto(rootfs, src, dst string) error {
-	data, err := os.ReadFile(src)
+	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", src, err)
 	}
-	st, err := os.Stat(src)
+	defer in.Close()
+	st, err := in.Stat()
 	if err != nil {
 		return err
 	}
@@ -385,8 +387,13 @@ func copyInto(rootfs, src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(target, data, st.Mode().Perm()); err != nil {
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, st.Mode().Perm())
+	if err != nil {
 		return fmt.Errorf("write %s: %w", target, err)
 	}
-	return nil
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return fmt.Errorf("write %s: %w", target, err)
+	}
+	return out.Close()
 }

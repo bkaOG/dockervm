@@ -27,6 +27,7 @@ type Manifest struct {
 	Version            int               `json:"version"`
 	CreatedAt          time.Time         `json:"createdAt"`
 	SourceImage        string            `json:"sourceImage"`
+	Arch               string            `json:"arch,omitempty"` // x86_64 or aarch64; empty = legacy x86_64
 	DiskSizeBytes      int64             `json:"diskSizeBytes"`
 	ESPBytes           int64             `json:"espBytes"`
 	Formats            []string          `json:"formats"`

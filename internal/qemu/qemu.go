@@ -1,11 +1,14 @@
-// Package qemu constructs qemu-system-x86_64 argument lists for running
-// built VM images, both via UEFI firmware and via direct kernel boot.
+// Package qemu constructs QEMU argument lists for running built VM images,
+// both via UEFI firmware and via direct kernel boot, on x86-64 (q35) and
+// aarch64 (virt).
 package qemu
 
 import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/bkaOG/dockervm/internal/arch"
 )
 
 // NetSpec describes the VM's network attachment.
@@ -19,7 +22,8 @@ type NetSpec struct {
 
 // Spec describes one QEMU invocation.
 type Spec struct {
-	Binary     string // defaults to qemu-system-x86_64
+	Binary     string    // defaults to the arch-appropriate qemu-system binary
+	Arch       arch.Arch // target arch; empty = x86_64 (legacy default)
 	DiskImage  string
 	DiskFormat string // raw or qcow2
 	// Direct kernel boot (used when Firmware is empty):
@@ -36,12 +40,22 @@ type Spec struct {
 	ExtraArgs []string
 }
 
-// BinaryName returns the QEMU binary name.
+// targetArch returns the spec's architecture, defaulting to x86_64 when
+// unset so older callers and saved specs keep their historical behavior.
+// Callers that read a manifest should pass the manifest's arch explicitly.
+func (s Spec) targetArch() arch.Arch {
+	if s.Arch.Valid() {
+		return s.Arch
+	}
+	return arch.X86_64
+}
+
+// BinaryName returns the QEMU binary name for the target architecture.
 func (s Spec) BinaryName() string {
 	if s.Binary != "" {
 		return s.Binary
 	}
-	return "qemu-system-x86_64"
+	return s.targetArch().QEMUBinary()
 }
 
 // Args renders the argument list (without the binary name). It returns an
@@ -51,7 +65,7 @@ func (s Spec) Args() ([]string, error) {
 	if s.Firmware == "" && s.Kernel == "" {
 		return nil, fmt.Errorf("qemu: either Firmware (UEFI boot) or Kernel (direct kernel boot) must be set")
 	}
-	args := []string{"-machine", "q35"}
+	args := []string{"-machine", s.targetArch().QEMUMachine()}
 	if s.KVM {
 		args = append(args, "-enable-kvm", "-cpu", "host")
 	}
@@ -69,7 +83,7 @@ func (s Spec) Args() ([]string, error) {
 	if format == "" {
 		format = "raw"
 	}
-	args = append(args, "-drive", fmt.Sprintf("file=%s,format=%s,if=virtio", s.DiskImage, format))
+	args = append(args, "-drive", fmt.Sprintf("file=%s,format=%s,if=virtio", escapeValue(s.DiskImage), format))
 
 	if s.Firmware != "" {
 		args = append(args, "-bios", s.Firmware)
@@ -95,7 +109,15 @@ func (s Spec) netdevArgs() string {
 	if br == "" {
 		br = "virbr0"
 	}
-	return "bridge,id=net0,br=" + br
+	return "bridge,id=net0,br=" + escapeValue(br)
+}
+
+// escapeValue escapes a value embedded in a comma-separated QEMU option
+// string (e.g. -drive file=..., -netdev br=...): a literal comma is written
+// as a doubled comma per QEMU's option parser, so paths and bridge names
+// containing commas cannot corrupt or inject options.
+func escapeValue(v string) string {
+	return strings.ReplaceAll(v, ",", ",,")
 }
 
 // CommandLine renders the full command including the binary name, for logs

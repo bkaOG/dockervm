@@ -122,3 +122,15 @@ func TestDiscover(t *testing.T) {
 		t.Errorf("Discover = %q, want dockervm.yaml (preferred)", got)
 	}
 }
+
+func TestLoadArch(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, dir, "arch.yaml", "build:\n  arch: aarch64\n")
+	f, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if f.Build.Arch != "aarch64" {
+		t.Errorf("build.arch = %q, want aarch64", f.Build.Arch)
+	}
+}

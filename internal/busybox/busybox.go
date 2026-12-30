@@ -46,10 +46,13 @@ var applets = []struct {
 
 // UdhcpcScript is the busybox udhcpc lease script installed into the guest.
 // udhcpc invokes it with $1 = bound|renew|deconfig and lease data in env vars.
+// Existing IPv4 addresses are flushed before configuring the new lease so a
+// changed address on renew does not leave stale addresses behind.
 const UdhcpcScript = `#!/bin/sh
 # dockervm udhcpc lease script (busybox udhcpc protocol)
 case "$1" in
   bound|renew)
+    ip -4 addr flush dev "$interface" 2>/dev/null
     ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
     if [ -n "$router" ]; then
       set -- $router
@@ -182,11 +185,15 @@ func Inject(rootfs, busyboxPath string, availableApplets map[string]bool) error 
 		link := filepath.Join(dir, a.name)
 		// Relative symlink so it resolves inside the VM regardless of
 		// mount points: /bin/x -> busybox, /sbin/x -> ../bin/busybox.
+		// Note: this intentionally replaces same-named binaries from the
+		// application image (e.g. its /bin/sh) with busybox applets.
 		target := "busybox"
 		if a.dir == "/sbin" {
 			target = "../bin/busybox"
 		}
-		_ = os.Remove(link) // replace any existing file/symlink
+		if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("replace %s with busybox applet: %w", link, err)
+		}
 		if err := os.Symlink(target, link); err != nil {
 			return fmt.Errorf("symlink %s: %w", link, err)
 		}

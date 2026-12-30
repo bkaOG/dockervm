@@ -161,3 +161,59 @@ func TestJobHCLDefaults(t *testing.T) {
 		t.Errorf("default memory missing:\n%s", hcl)
 	}
 }
+
+func TestJobHCLJobType(t *testing.T) {
+	base := Spec{
+		JobName:     "dockervm-app",
+		ArtifactURL: "https://example.com/disk.img",
+		Firmware:    "/usr/share/OVMF/OVMF_CODE.fd",
+	}
+	// Empty JobType keeps the historical service default.
+	hcl, err := JobHCL(base)
+	if err != nil {
+		t.Fatalf("JobHCL: %v", err)
+	}
+	if !strings.Contains(hcl, `type        = "service"`) {
+		t.Errorf("default job type should be service:\n%s", hcl)
+	}
+	// Batch jobs (one-shot workloads) render type = "batch".
+	batch := base
+	batch.JobType = "batch"
+	hcl, err = JobHCL(batch)
+	if err != nil {
+		t.Fatalf("JobHCL batch: %v", err)
+	}
+	if !strings.Contains(hcl, `type        = "batch"`) {
+		t.Errorf("batch job type not rendered:\n%s", hcl)
+	}
+	if !strings.Contains(hcl, "# Job type: batch") {
+		t.Errorf("job type comment missing:\n%s", hcl)
+	}
+	// Invalid job types are rejected.
+	bad := base
+	bad.JobType = "system"
+	if _, err := JobHCL(bad); err == nil {
+		t.Error("expected error for invalid JobType")
+	}
+}
+
+func TestJobHCLArch(t *testing.T) {
+	hcl, err := JobHCL(Spec{
+		JobName:     "dockervm-arm",
+		Arch:        "aarch64",
+		ArtifactURL: "https://example.com/disk.img",
+		Firmware:    "/usr/share/AAVMF/AAVMF_CODE.fd",
+	})
+	if err != nil {
+		t.Fatalf("JobHCL: %v", err)
+	}
+	for _, want := range []string{
+		`command = "qemu-system-aarch64"`,
+		`"-machine", "virt"`,
+		"# Architecture: aarch64",
+	} {
+		if !strings.Contains(hcl, want) {
+			t.Errorf("aarch64 job HCL missing %q:\n%s", want, hcl)
+		}
+	}
+}

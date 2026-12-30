@@ -8,6 +8,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/bkaOG/dockervm/internal/arch"
 	"github.com/bkaOG/dockervm/internal/qemu"
 )
 
@@ -15,6 +16,16 @@ import (
 type Spec struct {
 	JobName     string
 	Datacenters []string
+
+	// JobType is "service" or "batch" (empty = "service", the historical
+	// default). The CLI derives it from the image's restart policy:
+	// "always" → service (Nomad restarts crashed VMs), "on-failure"/"no" →
+	// batch (a clean guest poweroff marks the job completed instead of
+	// rerunning a finished one-shot workload).
+	JobType string
+	// Arch is the image's target architecture; it selects the QEMU binary
+	// and machine type. Empty = x86_64 (legacy images).
+	Arch arch.Arch
 
 	// ArtifactURL is the HTTP(S) URL the Nomad client downloads the disk
 	// image from (artifact stanza).
@@ -52,7 +63,7 @@ type Spec struct {
 
 const jobTemplate = `job "{{.JobName}}" {
   datacenters = [{{range $i, $dc := .Datacenters}}{{if $i}}, {{end}}"{{$dc}}"{{end}}]
-  type        = "service"
+  type        = "{{.JobType}}"
 
   group "vm" {
     count = 1
@@ -125,6 +136,15 @@ func JobHCL(s Spec) (string, error) {
 	if s.JobName == "" {
 		return "", fmt.Errorf("JobName is required")
 	}
+	if s.JobType == "" {
+		s.JobType = "service"
+	}
+	if s.JobType != "service" && s.JobType != "batch" {
+		return "", fmt.Errorf("invalid JobType %q (want service or batch)", s.JobType)
+	}
+	if !s.Arch.Valid() {
+		s.Arch = arch.X86_64 // legacy manifests without an arch field
+	}
 	if len(s.Datacenters) == 0 {
 		s.Datacenters = []string{"dc1"}
 	}
@@ -144,6 +164,7 @@ func JobHCL(s Spec) (string, error) {
 	// them, regardless of URL basenames. This deliberately avoids
 	// ${NOMAD_TASK_DIR}, whose meaning differs across task drivers.
 	qs := qemu.Spec{
+		Arch:       s.Arch,
 		DiskImage:  "local/" + s.DiskFileName,
 		DiskFormat: s.DiskFormat,
 		MemoryMiB:  s.MemoryMiB,
@@ -190,8 +211,13 @@ func JobHCL(s Spec) (string, error) {
 	b.WriteString("# Networking: bridge mode attaches the VM to a LAN bridge on the client\n")
 	b.WriteString("# (qemu-bridge-helper must be permitted to add tap devices); the guest\n")
 	b.WriteString("# configures its LAN IP via DHCP (or a static address baked into the image).\n")
+	fmt.Fprintf(&b, "# Job type: %s (derived from the image's restart policy: 'always' → service,\n", s.JobType)
+	b.WriteString("# 'on-failure'/'no' → batch so a clean guest poweroff completes the job\n")
+	b.WriteString("# instead of rerunning a finished workload).\n")
+	fmt.Fprintf(&b, "# Architecture: %s (Nomad clients must match the image architecture).\n", string(s.Arch))
 	if err := tmpl.Execute(&b, map[string]any{
 		"JobName":          escapeHCL(s.JobName),
+		"JobType":          s.JobType,
 		"Datacenters":      escapeAll(s.Datacenters),
 		"ArtifactURL":      escapeHCL(s.ArtifactURL),
 		"KernelURL":        escapeHCL(s.KernelURL),

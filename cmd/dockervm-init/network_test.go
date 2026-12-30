@@ -113,8 +113,12 @@ func TestFirstNonLoInterface(t *testing.T) {
 
 func TestConfigureNetworkNone(t *testing.T) {
 	cfg := initconfig.Config{Network: initconfig.NetworkConfig{Mode: "none"}}
-	if err := configureNetwork(cfg, nil); err != nil {
+	svc, err := configureNetwork(cfg, nil)
+	if err != nil {
 		t.Errorf("mode=none should not require busybox: %v", err)
+	}
+	if svc != nil {
+		t.Error("mode=none must not return a background service")
 	}
 }
 
@@ -125,7 +129,7 @@ func TestConfigureNetworkMissingBusybox(t *testing.T) {
 	if _, err := os.Stat("/bin/busybox"); err == nil {
 		t.Skip("host has /bin/busybox; cannot test missing-busybox path")
 	}
-	if err := configureNetwork(cfg, nil); err == nil {
+	if _, err := configureNetwork(cfg, nil); err == nil {
 		t.Error("expected error when busybox is missing")
 	}
 }

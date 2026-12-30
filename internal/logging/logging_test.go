@@ -42,3 +42,15 @@ func TestDefaultLevelIsQuiet(t *testing.T) {
 		t.Error("Debug should be enabled with --verbose")
 	}
 }
+
+func TestInitInvalidFormat(t *testing.T) {
+	if err := Init(false, "xml"); err == nil {
+		t.Error("expected error for invalid log format")
+	}
+	if err := Init(false, "text"); err != nil {
+		t.Errorf("text format should be accepted: %v", err)
+	}
+	if err := Init(false, "json"); err != nil {
+		t.Errorf("json format should be accepted: %v", err)
+	}
+}

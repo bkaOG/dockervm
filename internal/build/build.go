@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bkaOG/dockervm/internal/arch"
 	"github.com/bkaOG/dockervm/internal/boot"
 	"github.com/bkaOG/dockervm/internal/busybox"
 	"github.com/bkaOG/dockervm/internal/disk"
@@ -50,9 +51,10 @@ type Options struct {
 	Tag        string // tag applied when building from a Dockerfile
 
 	OutputDir string
-	DiskSize  int64    // total virtual disk size in bytes
-	ESPSize   int64    // EFI system partition size in bytes
-	Formats   []string // subset of {"raw", "qcow2"}
+	Arch      arch.Arch // target architecture; empty = build host's arch
+	DiskSize  int64     // total virtual disk size in bytes
+	ESPSize   int64     // EFI system partition size in bytes
+	Formats   []string  // subset of {"raw", "qcow2"}
 
 	KernelPath      string // explicit kernel; empty = autodetect
 	InitramfsPath   string // optional initramfs
@@ -85,8 +87,9 @@ type Options struct {
 
 	Extraction ExtractionMode
 
-	R      runner.Runner
-	Stdout io.Writer // streaming output of docker build/pull
+	R        runner.Runner
+	Stdout   io.Writer // streaming output of docker build/pull
+	Progress io.Writer // step transitions ("==> ...") for humans; nil = quiet
 }
 
 // Result summarizes a successful build.
@@ -100,6 +103,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
+	a, err := arch.Parse(string(opts.Arch))
+	if err != nil {
+		return nil, err
+	}
+	opts.Arch = a
 	opts.setDefaults()
 	if err := validateRuntimeOpts(opts); err != nil {
 		return nil, err
@@ -109,6 +117,21 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		r = runner.Exec{}
 	}
 
+	// progress emits human-oriented step transitions to opts.Progress
+	// (stderr in the CLI). Unlike slog Info logs these are visible by
+	// default so long builds never look hung; pass --quiet to suppress.
+	t0 := time.Now()
+	step := func(format string, args ...any) {
+		if opts.Progress != nil {
+			fmt.Fprintf(opts.Progress, "==> "+format+"\n", args...)
+		}
+	}
+	defer func() {
+		if opts.Progress != nil {
+			fmt.Fprintf(opts.Progress, "build finished in %s\n", time.Since(t0).Round(time.Millisecond))
+		}
+	}()
+
 	tmp, err := os.MkdirTemp("", "dockervm-build-")
 	if err != nil {
 		return nil, err
@@ -117,11 +140,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	dc := &docker.Client{R: r, Stdout: opts.Stdout}
 
+	step("ensuring docker image (image=%s dockerfile=%s)", opts.Image, opts.Dockerfile)
 	slog.Info("ensuring docker image", "dockerfile", opts.Dockerfile, "image", opts.Image)
 	imageRef, err := ensureImage(ctx, dc, opts)
 	if err != nil {
 		return nil, err
 	}
+	step("inspecting image config (%s)", imageRef)
 	slog.Info("inspecting image config", "image", imageRef)
 
 	imgCfg, err := dc.InspectConfig(ctx, imageRef)
@@ -157,6 +182,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	tarPath := filepath.Join(tmp, "rootfs.tar")
+	step("exporting root filesystem (%s)", imageRef)
 	slog.Info("exporting root filesystem", "image", imageRef)
 	cleanup, err := dc.ExportRootfs(ctx, imageRef, tarPath)
 	if err != nil {
@@ -165,15 +191,20 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	defer cleanup()
 
 	rootfsDir := filepath.Join(tmp, "rootfs")
+	step("extracting root filesystem")
 	mode, fakerootState, warnings, err := extractRootfs(ctx, r, opts.Extraction, tarPath, rootfsDir, tmp)
 	if err != nil {
 		return nil, err
 	}
 	slog.Info("extracted root filesystem", "mode", mode)
 
+	step("installing dockervm-init and guest config")
 	initBin, err := findInitBinary(opts.InitBinaryPath)
 	if err != nil {
 		return nil, err
+	}
+	if err := arch.CheckBinaryArch(initBin, a); err != nil {
+		return nil, fmt.Errorf("init binary arch mismatch: %w (pass --init-binary with an %s dockervm-init, e.g. from the matching dist tarball)", err, a)
 	}
 	if err := injectRootfs(rootfsDir, initCfg, initBin); err != nil {
 		return nil, err
@@ -182,11 +213,15 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// busybox provides the guest shell and the network tooling. It is
 	// required unless networking is disabled.
 	busyboxIncluded := false
+	step("locating busybox for the guest")
 	bbPath, bbStatic, bbErr := busybox.Find(opts.BusyboxPath)
 	switch {
 	case bbErr != nil && opts.NetworkMode != "none":
 		return nil, fmt.Errorf("guest networking needs busybox: %w (or build with --network none)", bbErr)
 	case bbErr == nil:
+		if err := arch.CheckBinaryArch(bbPath, a); err != nil {
+			return nil, fmt.Errorf("busybox arch mismatch: %w (pass --busybox with a static %s busybox)", err, a)
+		}
 		// Only symlink applets the binary actually provides (avoids dangling
 		// links for reduced busybox builds); fall back to the full curated
 		// set when the query fails.
@@ -204,9 +239,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	sshEnabled := false
 	sshVersion := ""
 	if opts.SSH {
+		step("installing OpenSSH server (post-quantum KEX)")
 		sshdPath, err := ssh.FindSSHD(opts.SSHDPath)
 		if err != nil {
 			return nil, fmt.Errorf("SSH requested: %w", err)
+		}
+		if err := arch.CheckBinaryArch(sshdPath, a); err != nil {
+			return nil, fmt.Errorf("sshd arch mismatch: %w (cross-arch SSH injection is not supported; build on a %s host or disable --ssh)", err, a)
 		}
 		major, minor, err := ssh.CheckVersion(ctx, r, sshdPath)
 		if err != nil {
@@ -238,17 +277,16 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			return nil, err
 		}
 		sshEnabled = true
-		if opts.SSHPasswordAuth && opts.RootPassword == "" && opts.RootPasswordFile == "" {
-			warnings = append(warnings, "SSH password auth is enabled but no root password was set; only key-based logins will work")
-		}
 	}
 
 	// Root password (hashed into /etc/shadow; plaintext never written).
 	rootPasswordSet := false
+	step("resolving root password")
 	rootPassword, err := resolveRootPassword(opts)
 	if err != nil {
 		return nil, err
 	}
+	warnings = append(warnings, runtimeWarnings(opts, rootPassword)...)
 	if rootPassword != "" {
 		setter := &rootpw.Setter{R: r, OpenSSLPath: opts.OpenSSLPath}
 		if err := setter.Set(ctx, rootfsDir, rootPassword); err != nil {
@@ -257,11 +295,12 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		rootPasswordSet = true
 	}
 
-	kernelPath, err := boot.FindKernel(opts.KernelPath)
+	step("locating boot ingredients (kernel, systemd-boot) for %s", a)
+	kernelPath, err := boot.FindKernel(opts.KernelPath, a)
 	if err != nil {
 		return nil, err
 	}
-	systemdBootPath, err := boot.FindSystemdBoot(opts.SystemdBootPath)
+	systemdBootPath, err := boot.FindSystemdBoot(opts.SystemdBootPath, a)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +329,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	cmdline := boot.KernelCmdline(layout.RootPARTUUID(), opts.ExtraCmdline)
+	cmdline := boot.KernelCmdline(layout.RootPARTUUID(), opts.ExtraCmdline, a)
 
 	loaderConfPath := filepath.Join(tmp, "loader.conf")
 	if err := os.WriteFile(loaderConfPath, []byte(boot.LoaderConf()), 0o644); err != nil {
@@ -306,7 +345,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	espFiles := []disk.ESPFile{
-		{Source: systemdBootPath, Target: boot.ESPBootX64},
+		{Source: systemdBootPath, Target: a.ESPBootPath()},
 		{Source: kernelPath, Target: boot.ESPKernel},
 		{Source: loaderConfPath, Target: boot.ESPLoaderConf},
 		{Source: entryConfPath, Target: boot.ESPEntryConf},
@@ -327,6 +366,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	builder := &disk.Builder{R: r}
+	step("building disk image (%s, %s)", rawPath, size.Format(layout.TotalBytes))
 	slog.Info("building disk image", "path", rawPath, "size", layout.TotalBytes, "esp", layout.ESPBytes)
 	if err := builder.Build(ctx, disk.ImageSpec{
 		Path:          rawPath,
@@ -353,9 +393,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		files["qcow2"] = "disk.qcow2"
 	}
 
+	step("writing manifest")
 	m := &manifest.Manifest{
 		CreatedAt:          time.Now().UTC(),
 		SourceImage:        imageRef,
+		Arch:               string(a),
 		DiskSizeBytes:      layout.TotalBytes,
 		ESPBytes:           layout.ESPBytes,
 		Formats:            opts.Formats,
@@ -493,6 +535,26 @@ func ensureImage(ctx context.Context, dc *docker.Client, opts Options) (string, 
 	return tag, nil
 }
 
+// runtimeWarnings returns the warnings derived from the guest runtime
+// options (SSH key sharing, SSH lockout, empty password file). Kept separate
+// from Run so the warning logic is unit-testable without the pipeline.
+func runtimeWarnings(opts Options, rootPassword string) []string {
+	var w []string
+	if opts.SSH {
+		w = append(w, "SSH host keys are generated at build time; every VM started from this image shares the same host keys (per-boot host keys are future work) — store and distribute the image accordingly")
+		if opts.SSHPasswordAuth && opts.RootPassword == "" && opts.RootPasswordFile == "" {
+			w = append(w, "SSH password auth is enabled but no root password was set; only key-based logins will work")
+		}
+		if len(opts.SSHAuthorizedKeys) == 0 && rootPassword == "" {
+			w = append(w, "SSH is enabled but no authorized keys and no root password are configured; nobody will be able to log in — pass --ssh-authorized-key or --root-password[-file]")
+		}
+	}
+	if opts.RootPasswordFile != "" && rootPassword == "" {
+		w = append(w, fmt.Sprintf("root password file %s is empty; no root password will be set", opts.RootPasswordFile))
+	}
+	return w
+}
+
 // resolveRootPassword returns the root password from the option or its
 // file, trimming a single trailing newline from file content.
 func resolveRootPassword(opts Options) (string, error) {
@@ -596,16 +658,27 @@ func lookPath(file string) string {
 	return p
 }
 
+// copyFile copies src to dst, streaming the content and preserving the
+// source's permission bits.
 func copyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
+	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
-	st, err := os.Stat(src)
+	defer in.Close()
+	st, err := in.Stat()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, data, st.Mode().Perm())
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, st.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // Summarize renders a human-readable summary of a build result.
@@ -613,6 +686,7 @@ func (r *Result) Summarize() string {
 	m := r.Manifest
 	var b strings.Builder
 	fmt.Fprintf(&b, "built VM image from %s\n", r.ImageRef)
+	fmt.Fprintf(&b, "  arch:       %s\n", m.Arch)
 	fmt.Fprintf(&b, "  disk size:  %s\n", size.Format(m.DiskSizeBytes))
 	fmt.Fprintf(&b, "  formats:    %s\n", strings.Join(m.Formats, ", "))
 	fmt.Fprintf(&b, "  root=PARTUUID=%s\n", m.RootPARTUUID)

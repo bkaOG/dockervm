@@ -14,7 +14,8 @@ import (
 
 // parseCmdline parses a kernel command line into a map of dockervm.*
 // overrides. Only keys with the "dockervm." prefix are kept; the prefix is
-// stripped. Values may be comma-separated for list-like keys (dns).
+// retained in the map keys (lookups use the full "dockervm.*" key). Values
+// may be comma-separated for list-like keys (dns).
 func parseCmdline(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -82,19 +83,21 @@ func ensureHosts(hostname string) {
 
 // configureNetwork brings up the guest NIC according to the config: loopback
 // always, then DHCP (busybox udhcpc in the background) or a static address.
-// Requires busybox in the image unless mode is "none".
-func configureNetwork(cfg initconfig.Config, ov map[string]string) error {
+// Requires busybox in the image unless mode is "none". In DHCP mode it
+// returns the udhcpc background service so the caller can supervise it;
+// otherwise the returned service is nil.
+func configureNetwork(cfg initconfig.Config, ov map[string]string) (*bgService, error) {
 	mode := cfg.Network.Mode
 	if mode == "" {
 		mode = "dhcp"
 	}
 	if mode == "none" {
 		logf("networking disabled (mode=none)")
-		return nil
+		return nil, nil
 	}
 	bb := busybox.GuestPath
 	if _, err := os.Stat(bb); err != nil {
-		return fmt.Errorf("busybox not found at %s; cannot configure networking", bb)
+		return nil, fmt.Errorf("busybox not found at %s; cannot configure networking", bb)
 	}
 
 	if err := runBusybox(bb, "ip", "link", "set", "lo", "up"); err != nil {
@@ -102,20 +105,20 @@ func configureNetwork(cfg initconfig.Config, ov map[string]string) error {
 	}
 	iface, err := firstNonLoInterface("/sys/class/net")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	logf("configuring interface %s (mode=%s)", iface, mode)
 	if err := runBusybox(bb, "ip", "link", "set", iface, "up"); err != nil {
-		return fmt.Errorf("bring %s up: %w", iface, err)
+		return nil, fmt.Errorf("bring %s up: %w", iface, err)
 	}
 
 	switch mode {
 	case "dhcp":
 		return startDHCP(bb, iface)
 	case "static":
-		return configureStatic(bb, iface, cfg.Network)
+		return nil, configureStatic(bb, iface, cfg.Network)
 	default:
-		return fmt.Errorf("unknown network mode %q", mode)
+		return nil, fmt.Errorf("unknown network mode %q", mode)
 	}
 }
 
@@ -135,31 +138,41 @@ func firstNonLoInterface(sysfsDir string) (string, error) {
 }
 
 // startDHCP starts busybox udhcpc in the background and waits (up to 15s)
-// for an IPv4 address to appear on the interface. The udhcpc process keeps
-// running to renew the lease; dockervm-init reaps it if it exits.
-func startDHCP(bb, iface string) error {
-	cmd := exec.Command(bb, "udhcpc",
-		"-i", iface,
-		"-s", busybox.UdhcpcScriptPath,
-		"-p", "/run/udhcpc."+iface+".pid",
-	)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start udhcpc: %w", err)
+// for an IPv4 address to appear on the interface. The returned service is
+// supervised by runChild: if udhcpc exits later (e.g. lease lost), it is
+// restarted with backoff so the guest does not silently lose networking.
+func startDHCP(bb, iface string) (*bgService, error) {
+	svc := &bgService{name: "udhcpc"}
+	svc.start = func() (*exec.Cmd, error) {
+		cmd := exec.Command(bb, "udhcpc",
+			"-i", iface,
+			"-s", busybox.UdhcpcScriptPath,
+			"-p", "/run/udhcpc."+iface+".pid",
+		)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		logf("udhcpc started on %s (pid %d)", iface, cmd.Process.Pid)
+		return cmd, nil
 	}
-	logf("udhcpc started on %s (pid %d), waiting for lease", iface, cmd.Process.Pid)
+	cmd, err := svc.start()
+	if err != nil {
+		return nil, fmt.Errorf("start udhcpc: %w", err)
+	}
+	svc.cmd = cmd
 
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if hasIPv4Address(bb, iface) {
 			logf("interface %s has an IPv4 address", iface)
-			return nil
+			return svc, nil
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
 	logf("warning: no IPv4 address on %s after 15s; starting workload anyway", iface)
-	return nil
+	return svc, nil
 }
 
 // configureStatic assigns a static address, gateway, and DNS servers.

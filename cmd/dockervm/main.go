@@ -6,12 +6,16 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/bkaOG/dockervm/internal/arch"
 	"github.com/bkaOG/dockervm/internal/boot"
 	"github.com/bkaOG/dockervm/internal/build"
 	"github.com/bkaOG/dockervm/internal/config"
@@ -147,8 +151,8 @@ func addLoggingFlags(fs *flag.FlagSet) *loggingFlags {
 	}
 }
 
-func (l *loggingFlags) init() {
-	logging.Init(*l.verbose, *l.format)
+func (l *loggingFlags) init() error {
+	return logging.Init(*l.verbose, *l.format)
 }
 
 // cmdHelp renders versatile help: per-command text help, the config file
@@ -246,6 +250,7 @@ func cmdBuild(args []string) int {
 	dockerfile := fs.String("f", b.Dockerfile, "Dockerfile to build (exactly one of -f/--image)")
 	image := fs.String("image", b.Image, "existing image reference to convert")
 	output := fs.String("o", b.Output, "output directory (required)")
+	archFlag := fs.String("arch", b.Arch, "target architecture: x86_64 or aarch64 (default: build host's arch)")
 	diskSize := fs.String("disk-size", strDefault(b.DiskSize, "2G"), "total virtual disk size, e.g. 512M, 2G, 10G")
 	espSize := fs.String("esp-size", strDefault(b.ESPSize, "128M"), "EFI system partition size")
 	formats := fs.String("format", strDefault(b.Format, "raw"), "output format: raw, qcow2, or both")
@@ -272,7 +277,7 @@ func cmdBuild(args []string) int {
 	backoff := fs.Duration("restart-backoff", backoffDefault, "base delay between restarts (doubles each attempt, capped at 30s)")
 	busyboxPath := fs.String("busybox", b.Busybox, "static busybox binary to inject (default: autodetect); provides the guest shell and network tooling")
 	opensslPath := fs.String("openssl", b.OpenSSL, "openssl binary for root password hashing (default: PATH lookup)")
-	sshEnable := fs.Bool("ssh", boolDefault(b.SSH.Enabled, false), "enable the OpenSSH server in the guest (requires OpenSSH >= 10.0 on the build host for post-quantum KEX)")
+	sshEnable := fs.Bool("ssh", boolDefault(b.SSH.Enabled, false), "enable the OpenSSH server in the guest (requires OpenSSH >= 9.0 on the build host; mlkem768 PQ KEX needs >= 9.9)")
 	sshPort := fs.Int("ssh-port", intDefault(b.SSH.Port, 22), "SSH port")
 	sshPasswordAuth := fs.Bool("ssh-password-auth", boolDefault(b.SSH.PasswordAuth, false), "allow password logins over SSH (default: public key only)")
 	sshdPath := fs.String("sshd", b.SSH.SSHD, "sshd binary on the build host (default: autodetect)")
@@ -280,6 +285,7 @@ func cmdBuild(args []string) int {
 	sshKeygenPath := fs.String("ssh-keygen", b.SSH.SSHKeygen, "ssh-keygen binary for host key generation (default: autodetect)")
 	rootPassword := fs.String("root-password", b.RootPassword, "root password (hashed into /etc/shadow; prefer --root-password-file to avoid shell history)")
 	rootPasswordFile := fs.String("root-password-file", b.RootPasswordFile, "file containing the root password")
+	quiet := fs.Bool("quiet", false, "suppress progress output (step lines on stderr)")
 	sshKeys := stringListFlag(b.SSH.AuthorizedKeys)
 	fs.Var(&sshKeys, "ssh-authorized-key", "root SSH authorized key (repeatable, combined with config keys); prefix with @ to read keys from a file, one per line")
 	fs.Usage = func() {
@@ -287,10 +293,18 @@ func cmdBuild(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
-	logFlags.init()
+	if err := logFlags.init(); err != nil {
+		fmt.Fprintf(os.Stderr, "build: %v\n", err)
+		return 2
+	}
 
 	if *output == "" {
 		fmt.Fprintln(os.Stderr, "build: -o output directory is required")
+		return 2
+	}
+	targetArch, err := arch.Parse(*archFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build: --arch: %v\n", err)
 		return 2
 	}
 	if (*dockerfile == "") == (*image == "") {
@@ -325,12 +339,22 @@ func cmdBuild(args []string) int {
 		return 2
 	}
 
-	res, err := build.Run(context.Background(), build.Options{
+	// Cancel the whole pipeline on Ctrl-C/SIGTERM: the runner uses
+	// exec.CommandContext, so in-flight docker/mkfs/qemu-img children are
+	// killed instead of being orphaned.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var progress io.Writer = os.Stderr
+	if *quiet {
+		progress = nil
+	}
+	res, err := build.Run(ctx, build.Options{
 		Dockerfile:        *dockerfile,
 		ContextDir:        *contextDir,
 		Image:             *image,
 		Tag:               *tag,
 		OutputDir:         *output,
+		Arch:              targetArch,
 		DiskSize:          diskBytes,
 		ESPSize:           espBytes,
 		Formats:           formatList,
@@ -360,6 +384,7 @@ func cmdBuild(args []string) int {
 		OpenSSLPath:       *opensslPath,
 		Extraction:        build.ExtractionMode(*extraction),
 		Stdout:            os.Stdout,
+		Progress:          progress,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build: %v\n", err)
@@ -431,9 +456,16 @@ func cmdRun(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
-	logFlags.init()
+	if err := logFlags.init(); err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
+		return 2
+	}
 	if fs.NArg() != 1 {
 		fs.Usage()
+		return 2
+	}
+	if *memory <= 0 || *cpus <= 0 {
+		fmt.Fprintln(os.Stderr, "run: --memory and --cpus must be positive")
 		return 2
 	}
 	dir := fs.Arg(0)
@@ -445,6 +477,13 @@ func cmdRun(args []string) int {
 	diskPath, diskFormat, err := diskSpec(m, dir, "raw", false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	// Images built before the arch field existed are x86-64.
+	a, err := arch.Normalize(m.Arch, arch.X86_64)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: manifest arch: %v\n", err)
 		return 1
 	}
 
@@ -462,6 +501,7 @@ func cmdRun(args []string) int {
 	}
 
 	qs := qemu.Spec{
+		Arch:       a,
 		DiskImage:  diskPath,
 		DiskFormat: diskFormat,
 		MemoryMiB:  *memory,
@@ -475,7 +515,7 @@ func cmdRun(args []string) int {
 			fmt.Fprintln(os.Stderr, "run: --shell requires direct kernel boot; cannot be combined with --firmware")
 			return 2
 		}
-		fw, err := boot.FindOVMF(*firmware)
+		fw, err := boot.FindOVMF(*firmware, a)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -561,9 +601,16 @@ func cmdNomad(args []string) int {
 		fs.PrintDefaults()
 	}
 	_ = parseInterspersed(fs, args)
-	logFlags.init()
+	if err := logFlags.init(); err != nil {
+		fmt.Fprintf(os.Stderr, "nomad: %v\n", err)
+		return 2
+	}
 	if fs.NArg() != 1 {
 		fs.Usage()
+		return 2
+	}
+	if *memory <= 0 || *cpus <= 0 {
+		fmt.Fprintln(os.Stderr, "nomad: --memory and --cpus must be positive")
 		return 2
 	}
 	dir := fs.Arg(0)
@@ -591,6 +638,23 @@ func cmdNomad(args []string) int {
 		jobName = "dockervm-" + sanitizeName(m.SourceImage)
 	}
 
+	// Images built before the arch field existed are x86-64.
+	a, err := arch.Normalize(m.Arch, arch.X86_64)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nomad: manifest arch: %v\n", err)
+		return 1
+	}
+
+	// Derive the Nomad job type from the image's restart policy: a VM whose
+	// workload runs forever ("always") is a service — Nomad should restart
+	// it if the VM dies. One-shot workloads ("on-failure"/"no") power the
+	// guest off when done; as a service, Nomad would rerun the finished
+	// workload, so those become batch jobs (clean poweroff = completed).
+	jobType := "batch"
+	if m.RestartPolicy == "always" {
+		jobType = "service"
+	}
+
 	if *net != "bridge" && *net != "none" {
 		fmt.Fprintf(os.Stderr, "nomad: invalid --net %q (want bridge or none)\n", *net)
 		return 2
@@ -612,7 +676,9 @@ func cmdNomad(args []string) int {
 
 	hcl, err := nomad.JobHCL(nomad.Spec{
 		JobName:          jobName,
-		Datacenters:      strings.Split(*datacenters, ","),
+		JobType:          jobType,
+		Arch:             a,
+		Datacenters:      splitNonEmpty(*datacenters),
 		ArtifactURL:      *artifactURL,
 		ArtifactChecksum: *artifactChecksum,
 		DiskFileName:     filepath.Base(diskFile),

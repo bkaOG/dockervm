@@ -74,6 +74,25 @@ bin/dockervm nomad out/nginx --artifact-url https://example.com/images/nginx/dis
   --bridge br0 --vm-ip 10.0.0.5/24 --vm-gateway 10.0.0.1 > nginx.nomad.hcl
 ```
 
+### Architectures: x86-64 and aarch64
+
+Images can target **x86_64** (default on x86-64 hosts) or **aarch64**
+(default on ARM64 hosts); select explicitly with `--arch x86_64|aarch64`
+(or `build.arch` in the YAML config). The target arch selects the ESP
+bootloader path (`BOOTX64.EFI` vs `BOOTAA64.EFI`), the systemd-boot and
+OVMF/AAVMF firmware candidates, the kernel console (`ttyS0` vs `ttyAMA0`),
+and the QEMU binary/machine (`qemu-system-x86_64`/q35 vs
+`qemu-system-aarch64`/virt). `run` and `nomad` read the arch from the
+image's manifest, so an aarch64 image boots with the right QEMU
+automatically (on x86-64 hosts via TCG emulation).
+
+Guest binaries must match the target arch — the build verifies this and
+fails loudly on mismatch: pass `--init-binary`/`--busybox` pointing at
+an aarch64 `dockervm-init`/busybox when cross-building (the dist tarballs
+ship both arches), and note that SSH injection requires a target-arch
+`sshd` (build on an ARM host for aarch64 images with `--ssh`). For
+aarch64 direct kernel boot, QEMU expects an uncompressed `Image`.
+
 ### Guest runtime behavior
 
 - **Networking (LAN bridge only)**: the VM's virtio NIC is attached to a host
@@ -111,7 +130,12 @@ algorithms. Dropbear was evaluated and rejected: it has no post-quantum
 support. Note that PQ here covers key exchange only — authentication
 signatures remain classical. The build copies `sshd` (plus `sshd-session`
 on ≥ 10.0) and their shared-library closure into the image, generates host
-keys, and `dockervm-init` runs sshd as a supervised background service.
+keys, and `dockervm-init` runs sshd as a supervised background service
+(with exponential backoff on crash). **Host keys are generated at build
+time, so every VM started from the same image shares them** — the build
+emits a warning; treat the image as sensitive and prefer per-boot keys
+once implemented. The build also warns when SSH is enabled without any
+login method (no keys, no password).
 
 ```sh
 # Key-based root login (default: password auth disabled)
@@ -169,14 +193,19 @@ dockervm help --llm        # comprehensive LLM-optimized markdown document
 dockervm help --format json | jq .   # structured documentation for tooling
 ```
 
-### Logging
+### Logging & progress output
 
 Diagnostics go to stderr; product output (generated jobs/scripts, summaries)
-stays on stdout. Logging uses structured `log/slog`: quiet by default
-(warnings only), `--verbose` enables info/debug progress logs (including
-every external command executed), and `--log-format json` emits structured
-JSON for CI aggregation. Inside the VM, `dockervm-init` logs to the serial
-console with an uptime prefix (`dockervm-init [+12.3s] ...`).
+stays on stdout. Builds print human-oriented step lines to stderr by default
+(`==> exporting root filesystem`, …, `build finished in 3.2s`) so long
+builds never look hung; `--quiet` suppresses them. Diagnostics use
+structured `log/slog`: quiet by default (warnings only), `--verbose`
+enables info/debug logs (including every external command executed), and
+`--log-format json` emits structured JSON for CI aggregation (invalid
+formats are rejected). Inside the VM, `dockervm-init` logs to the serial
+console with an uptime prefix (`dockervm-init [+12.3s] ...`). Builds are
+cancelable: Ctrl-C/SIGTERM kills in-flight child processes (docker,
+mkfs, qemu-img) instead of orphaning them.
 
 ### How the build works rootlessly
 
@@ -198,17 +227,17 @@ The build host needs (mostly standard virtualization tooling):
 | gopkg.in/yaml.v3 | the only Go module dependency (YAML config files); fetched by `go build` |
 | Docker (or podman) | build/pull images, export rootfs |
 | tar + fakeroot | rootfs extraction with ownership preserved (rootless) |
-| busybox-static | guest shell + network configuration inside the VM |
-| OpenSSH ≥ 9.0 (`sshd`, `ssh-keygen`; `sshd-session` on ≥ 10.0) | guest SSH server with post-quantum key exchange (`--ssh`); ML-KEM needs ≥ 9.9, older versions are rejected |
+| busybox-static | guest shell + network configuration inside the VM; must match the target arch (`--busybox` when cross-building). Note: injected applets **replace same-named binaries of the application image** (e.g. its `/bin/sh`) with busybox symlinks |
+| OpenSSH ≥ 9.0 (`sshd`, `ssh-keygen`; `sshd-session` on ≥ 10.0) | guest SSH server with post-quantum key exchange (`--ssh`); ML-KEM needs ≥ 9.9, older versions are rejected; sshd must match the target arch |
 | openssl | root password hashing (`--root-password[-file]`) |
 | util-linux (`sfdisk`) | GPT partitioning of the image file |
 | e2fsprogs (`mkfs.ext4`) | root filesystem, populated without root via `-d` |
 | dosfstools (`mkfs.vfat`) | EFI system partition |
 | mtools (`mcopy`, `mmd`) | copy boot files into the ESP without mounting |
 | qemu-img | raw → qcow2 conversion |
-| QEMU + KVM, OVMF | local test runs (`dockervm run`) |
-| systemd-boot (`systemd-bootx64.efi`) | UEFI bootloader placed on the ESP |
-| a kernel with virtio + ext4 built in | e.g. distro cloud/KVM kernels; or supply an initramfs |
+| QEMU + KVM, OVMF/AAVMF | local test runs (`dockervm run`); `qemu-system-x86_64` + OVMF on x86-64, `qemu-system-aarch64` + AAVMF/OVMF on aarch64 |
+| systemd-boot (`systemd-bootx64.efi` / `systemd-bootaa64.efi`) | UEFI bootloader placed on the ESP (arch-dependent) |
+| a kernel with virtio + ext4 built in | e.g. distro cloud/KVM kernels; or supply an initramfs; aarch64 direct boot wants an uncompressed `Image` |
 
 All image construction happens on a plain file — **no root, no loop devices, no
 mounts required** on the build host.
@@ -236,9 +265,12 @@ with the tarballs and checksums attached.
 ## Status
 
 The core pipeline is implemented: `build` (Dockerfile/image → raw/qcow2 VM
-image with configurable disk size), `run` (local QEMU/KVM with LAN bridge
-networking and a busybox shell mode), `nomad` (job generation with bridge
-networking and static-IP overrides), plus the static `dockervm-init` PID 1 with guest network
+image with configurable disk size, for **x86-64 and aarch64**), `run` (local
+QEMU/KVM with LAN bridge networking and a busybox shell mode), `nomad` (job
+generation with bridge networking and static-IP overrides; the job type is
+derived from the image's restart policy — `always` → service, one-shot
+policies → batch so finished workloads are not rerun), plus the static
+`dockervm-init` PID 1 with guest network
 configuration (DHCP/static), app restart supervision, and an OpenSSH server
 with post-quantum key exchange (`--ssh`), root password, and authorized keys.
 All commands support YAML config files (`dockervm.yaml`) with flag override

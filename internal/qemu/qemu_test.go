@@ -122,3 +122,47 @@ func TestArgsNoBootMode(t *testing.T) {
 		t.Error("expected CommandLine error when neither Firmware nor Kernel is set")
 	}
 }
+
+func TestArgsAArch64(t *testing.T) {
+	s := Spec{
+		Arch:      "aarch64",
+		DiskImage: "/out/disk.img",
+		Kernel:    "/out/Image",
+		Cmdline:   "root=PARTUUID=x rw console=ttyAMA0",
+		Net:       NetSpec{Mode: "bridge", Bridge: "br0"},
+	}
+	args := joinArgs(t, s)
+	for _, want := range []string{
+		"-machine virt",
+		"-drive file=/out/disk.img,format=raw,if=virtio",
+		"-kernel /out/Image",
+	} {
+		if !strings.Contains(args, want) {
+			t.Errorf("aarch64 args missing %q:\n%s", want, args)
+		}
+	}
+	if strings.Contains(args, "q35") {
+		t.Errorf("aarch64 args must not use the x86 q35 machine:\n%s", args)
+	}
+	if s.BinaryName() != "qemu-system-aarch64" {
+		t.Errorf("BinaryName = %q, want qemu-system-aarch64", s.BinaryName())
+	}
+}
+
+func TestArgsCommaEscaping(t *testing.T) {
+	// QEMU option values are comma-separated; literal commas must be
+	// doubled so paths/bridge names cannot corrupt or inject options.
+	s := Spec{
+		DiskImage: "/out/my,disk.img",
+		Kernel:    "k",
+		Cmdline:   "c",
+		Net:       NetSpec{Mode: "bridge", Bridge: "br,0"},
+	}
+	args := joinArgs(t, s)
+	if !strings.Contains(args, "file=/out/my,,disk.img,format=raw") {
+		t.Errorf("disk path comma not escaped:\n%s", args)
+	}
+	if !strings.Contains(args, "br=br,,0") {
+		t.Errorf("bridge name comma not escaped:\n%s", args)
+	}
+}

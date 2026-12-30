@@ -1,17 +1,21 @@
 // Package boot locates the boot ingredients (kernel, systemd-boot, OVMF) on
 // the build host and renders the systemd-boot configuration placed on the
-// EFI System Partition.
+// EFI System Partition. All discovery is architecture-aware (see
+// internal/arch): x86-64 uses BOOTX64.EFI/q35/ttyS0, aarch64 uses
+// BOOTAA64.EFI/virt/ttyAMA0.
 package boot
 
 import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/bkaOG/dockervm/internal/arch"
 )
 
-// ESP target paths inside the EFI System Partition.
+// ESP target paths inside the EFI System Partition. The bootloader path
+// itself is architecture-dependent; use arch.Arch.ESPBootPath.
 const (
-	ESPBootX64    = "/EFI/BOOT/BOOTX64.EFI"
 	ESPKernel     = "/vmlinuz"
 	ESPInitramfs  = "/initramfs.img"
 	ESPLoaderConf = "/loader/loader.conf"
@@ -34,10 +38,12 @@ func requireExplicit(explicit, what string) (string, error) {
 	return explicit, nil
 }
 
-// FindKernel locates a kernel image. An explicit path wins; otherwise
-// well-known locations are searched. The kernel must have virtio and ext4
-// built in (or be paired with an initramfs providing them).
-func FindKernel(explicit string) (string, error) {
+// FindKernel locates a kernel image for the target architecture. An
+// explicit path wins; otherwise well-known locations are searched. The
+// kernel must have virtio and ext4 built in (or be paired with an initramfs
+// providing them). On aarch64, direct kernel boot expects an uncompressed
+// Image (or one QEMU accepts).
+func FindKernel(explicit string, a arch.Arch) (string, error) {
 	if explicit != "" {
 		return requireExplicit(explicit, "kernel")
 	}
@@ -45,68 +51,51 @@ func FindKernel(explicit string) (string, error) {
 	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		release = strings.TrimSpace(string(data))
 	}
-	candidates := []string{}
-	if release != "" {
-		candidates = append(candidates, "/boot/vmlinuz-"+release)
-	}
-	candidates = append(candidates,
-		"/boot/vmlinuz",
-		"/boot/vmlinuz-linux",
-		"/boot/vmlinuz-linux-lts",
-		"/boot/vmlinuz-virt",
-	)
+	candidates := a.KernelCandidates(release)
 	if k := firstExisting(candidates); k != "" {
 		return k, nil
 	}
-	return "", fmt.Errorf("no kernel found in %s; pass --kernel explicitly", strings.Join(candidates, ", "))
+	return "", fmt.Errorf("no %s kernel found in %s; pass --kernel explicitly", a, strings.Join(candidates, ", "))
 }
 
-// FindSystemdBoot locates the systemd-boot UEFI binary.
-func FindSystemdBoot(explicit string) (string, error) {
+// FindSystemdBoot locates the systemd-boot UEFI binary for the target
+// architecture.
+func FindSystemdBoot(explicit string, a arch.Arch) (string, error) {
 	if explicit != "" {
 		return requireExplicit(explicit, "systemd-boot")
 	}
-	candidates := []string{
-		"/usr/lib/systemd/boot/efi/systemd-bootx64.efi",
-		"/usr/share/systemd/boot/efi/systemd-bootx64.efi",
-		"/usr/lib/systemd/boot/efi/systemd-bootx64.efi",
-		"/boot/EFI/systemd/systemd-bootx64.efi",
-	}
+	candidates := a.SystemdBootCandidates()
 	if b := firstExisting(candidates); b != "" {
 		return b, nil
 	}
-	return "", fmt.Errorf("systemd-bootx64.efi not found (install the systemd-boot package) or pass --systemd-boot explicitly")
+	return "", fmt.Errorf("systemd-boot for %s not found in %s (install the systemd-boot package) or pass --systemd-boot explicitly", a, strings.Join(candidates, ", "))
 }
 
-// FindOVMF locates an OVMF firmware image for UEFI boots.
-func FindOVMF(explicit string) (string, error) {
+// FindOVMF locates an OVMF/AAVMF firmware image for the target architecture.
+func FindOVMF(explicit string, a arch.Arch) (string, error) {
 	if explicit != "" {
 		return requireExplicit(explicit, "OVMF firmware")
 	}
-	candidates := []string{
-		"/usr/share/OVMF/OVMF_CODE.fd",
-		"/usr/share/OVMF/OVMF_CODE_4M.fd",
-		"/usr/share/ovmf/OVMF.fd",
-		"/usr/share/qemu/OVMF.fd",
-		"/usr/share/edk2/x64/OVMF_CODE.fd",
-	}
+	candidates := a.OVMFCandidates()
 	if f := firstExisting(candidates); f != "" {
 		return f, nil
 	}
-	return "", fmt.Errorf("OVMF firmware not found in %s; pass --firmware explicitly", strings.Join(candidates, ", "))
+	return "", fmt.Errorf("OVMF firmware for %s not found in %s; pass --firmware explicitly", a, strings.Join(candidates, ", "))
 }
 
 // KernelCmdline builds the kernel command line. The root filesystem is
 // addressed by PARTUUID so the image boots regardless of the storage
-// controller (virtio-blk, virtio-scsi, AHCI) chosen by the hypervisor.
-func KernelCmdline(rootPARTUUID string, extra []string) string {
+// controller (virtio-blk, virtio-scsi, AHCI) chosen by the hypervisor. The
+// console device is architecture-specific (ttyS0 on x86-64, ttyAMA0 on
+// aarch64).
+func KernelCmdline(rootPARTUUID string, extra []string, a arch.Arch) string {
 	parts := []string{
 		"root=PARTUUID=" + rootPARTUUID,
 		"rootfstype=ext4",
 		"rw",
 		"rootwait",
 		"init=" + "/dockervm-init",
-		"console=ttyS0",
+		"console=" + a.Console(),
 	}
 	parts = append(parts, extra...)
 	return strings.Join(parts, " ")
