@@ -154,6 +154,8 @@ Debian specifics:
 | docker `permission denied` | `docker` group + re-login, `systemctl status docker` |
 | no network in guest on Wi-Fi | 802.11 cannot do L2 bridging — use `--net none` for local tests, or a wired Ethernet bridge |
 | guest gets no DHCP lease | bridge has no uplink/DHCP server; check the bridge's enslaved interface and your LAN's DHCP |
+| `mkfs.vfat` warnings: `block count mismatch` / `Number of clusters for 32 bit FAT is less then suggested minimum` | **Benign.** The ESP is intentionally smaller than the space after its offset (the partition table bounds it), and the FAT32 cluster minimum is advisory — Linux and OVMF accept small ESPs without issue |
+| build fails, partial `disk.img` disappears | intended: failed builds remove partial images so no bootable-looking artifact is left behind; fix the error and rebuild |
 
 ## 7. Workflow
 
