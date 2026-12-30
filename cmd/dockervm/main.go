@@ -529,6 +529,12 @@ func cmdRun(args []string) int {
 		}
 		qs.Kernel = kernel
 		qs.Cmdline = m.KernelCmdline
+		if *net == "none" {
+			// Override the baked-in network config so the guest skips
+			// configuration entirely instead of trying DHCP, finding no
+			// NIC, and logging a scary (harmless) error.
+			qs.Cmdline += " dockervm.net=none"
+		}
 		if *shell {
 			if !m.BusyboxIncluded {
 				fmt.Fprintln(os.Stderr, "run: image was built without busybox; rebuild with busybox available to use --shell")
