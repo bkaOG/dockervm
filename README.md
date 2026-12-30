@@ -264,6 +264,9 @@ with the tarballs and checksums attached.
 
 ## Status
 
+Local setup and the first end-to-end test procedure (Arch Linux dev machine,
+Debian CI/runtime hosts): [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
 The core pipeline is implemented: `build` (Dockerfile/image → raw/qcow2 VM
 image with configurable disk size, for **x86-64 and aarch64**), `run` (local
 QEMU/KVM with LAN bridge networking and a busybox shell mode), `nomad` (job

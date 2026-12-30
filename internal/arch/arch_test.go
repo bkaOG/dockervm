@@ -82,6 +82,16 @@ func TestArchSpecificValues(t *testing.T) {
 	if !foundAAVMF {
 		t.Error("aarch64 OVMF candidates missing AAVMF_CODE.fd")
 	}
+	// Arch Linux ships OVMF at /usr/share/ovmf/x64/OVMF_CODE.fd.
+	foundArch := false
+	for _, c := range X86_64.OVMFCandidates() {
+		if c == "/usr/share/ovmf/x64/OVMF_CODE.fd" {
+			foundArch = true
+		}
+	}
+	if !foundArch {
+		t.Error("x86_64 OVMF candidates missing the Arch Linux path /usr/share/ovmf/x64/OVMF_CODE.fd")
+	}
 }
 
 func TestKernelCandidates(t *testing.T) {

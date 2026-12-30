@@ -118,6 +118,9 @@ func (a Arch) OVMFCandidates() []string {
 	return []string{
 		"/usr/share/OVMF/OVMF_CODE.fd",
 		"/usr/share/OVMF/OVMF_CODE_4M.fd",
+		"/usr/share/ovmf/x64/OVMF_CODE.fd",    // Arch Linux (ovmf package)
+		"/usr/share/ovmf/x64/OVMF_CODE_4M.fd", // Arch Linux, 4M build
+		"/usr/share/edk2/ovmf/OVMF_CODE.fd",   // Arch Linux (legacy edk2-ovmf)
 		"/usr/share/ovmf/OVMF.fd",
 		"/usr/share/qemu/OVMF.fd",
 		"/usr/share/edk2/x64/OVMF_CODE.fd",
