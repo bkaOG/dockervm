@@ -64,6 +64,11 @@ func (e Exec) newCmd(ctx context.Context, cmd Command) *exec.Cmd {
 }
 
 func (e Exec) Run(ctx context.Context, cmd Command, w io.Writer) error {
+	// Fail with an actionable message when the executable is missing
+	// instead of the bare exec.Error ("executable file not found").
+	if _, err := exec.LookPath(cmd.Name); err != nil {
+		return fmt.Errorf("%s: executable %q not found in PATH (install it, or pass its path via the corresponding flag): %w", cmd, cmd.Name, err)
+	}
 	c := e.newCmd(ctx, cmd)
 	if w != nil {
 		c.Stdout = w

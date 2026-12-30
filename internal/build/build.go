@@ -126,9 +126,16 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			fmt.Fprintf(opts.Progress, "==> "+format+"\n", args...)
 		}
 	}
+	ok := false
 	defer func() {
-		if opts.Progress != nil {
-			fmt.Fprintf(opts.Progress, "build finished in %s\n", time.Since(t0).Round(time.Millisecond))
+		if opts.Progress == nil {
+			return
+		}
+		elapsed := time.Since(t0).Round(time.Millisecond)
+		if ok {
+			fmt.Fprintf(opts.Progress, "build finished in %s\n", elapsed)
+		} else {
+			fmt.Fprintf(opts.Progress, "build failed after %s\n", elapsed)
 		}
 	}()
 
@@ -426,6 +433,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		slog.Warn("build warning", "warning", w)
 	}
 	slog.Info("build complete", "output", opts.OutputDir, "image", imageRef)
+	ok = true
 	return &Result{Manifest: m, ImageRef: imageRef}, nil
 }
 

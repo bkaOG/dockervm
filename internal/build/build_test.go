@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -918,5 +919,39 @@ func TestPipelineProgressOutput(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("progress output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestPipelineProgressFailure(t *testing.T) {
+	tmp := t.TempDir()
+	initBin := filepath.Join(tmp, "dockervm-init")
+	writeGuestELF(t, initBin)
+	var progress strings.Builder
+	fake := &runner.Fake{
+		Errors: map[string]error{
+			cmdKey("docker", "image", "inspect", "img"): fmt.Errorf("daemon not running"),
+		},
+	}
+	_, err := Run(context.Background(), Options{
+		Image:          "img",
+		OutputDir:      filepath.Join(tmp, "out"),
+		DiskSize:       128 << 20,
+		ESPSize:        32 << 20,
+		Formats:        []string{"raw"},
+		InitBinaryPath: initBin,
+		NetworkMode:    "none",
+		Extraction:     ExtractionPlain,
+		R:              fake,
+		Progress:       &progress,
+	})
+	if err == nil {
+		t.Fatal("expected build error")
+	}
+	out := progress.String()
+	if !strings.Contains(out, "build failed after") {
+		t.Errorf("failure progress missing 'build failed after':\n%s", out)
+	}
+	if strings.Contains(out, "build finished") {
+		t.Errorf("failed build must not print 'build finished':\n%s", out)
 	}
 }
